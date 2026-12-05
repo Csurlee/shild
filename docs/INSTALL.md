@@ -395,7 +395,7 @@ By default Devin only advises. `devin.banEnabled` (the "Devin banning" button on
 
 ### Telegram alerts
 
-A message to your phone for each doubtful join the bot let in, with **Right** and **Wrong** buttons. Off by default. A press only records your mark; it never bans anyone.
+A message to your phone for each doubtful join the bot let in, with **Allow**, **Warn** and **Ban** buttons. Off by default. A press only records your mark; it never bans anyone.
 
 1. In Telegram, ask `@BotFather` for a new bot (`/newbot`). Use it only for Shild.
 2. Send your new bot one message, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` in a private browser window. The number in `"chat":{"id":...` is your chat id. It must be your private chat; a group does not work.

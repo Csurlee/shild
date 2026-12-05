@@ -81,7 +81,7 @@ def test_rate_limit_and_send_payload():
         for m in api.sent_messages:
             assert m["chat_id"] == "424242"
             buttons = m["reply_markup"]["inline_keyboard"][0]
-            assert [b["text"] for b in buttons] == ["Right", "Wrong"]
+            assert [b["text"] for b in buttons] == ["🟢 Allow", "🟡 Warn", "🔴 Ban"]
             assert all(len(b["callback_data"]) <= 64 for b in buttons)
             assert all(b["callback_data"].startswith("s:") for b in buttons)
     finally:
@@ -97,7 +97,8 @@ def test_send_payload_callback_data():
     assert m["text"] == "hello"
     buttons = m["reply_markup"]["inline_keyboard"][0]
     assert buttons[0]["callback_data"] == "s:a:1700000000-3"   # Right -> allow
-    assert buttons[1]["callback_data"] == "s:b:1700000000-3"   # Wrong -> ban
+    assert buttons[1]["callback_data"] == "s:w:1700000000-3"
+    assert buttons[2]["callback_data"] == "s:b:1700000000-3"
 
 
 # ---- button presses (ISC-45) ----
@@ -379,7 +380,7 @@ def test_answered_alert_loses_buttons_once():
     assert len(_edits(sent)) == 1
     edit = _edits(sent)[0]
     assert "reply_markup" not in edit and edit["message_id"] == 9
-    assert edit["text"].startswith("alert") and "Wrong → saved as 🔴 BAN" in edit["text"]
+    assert edit["text"].startswith("alert") and "You answered: 🔴 BAN" in edit["text"]
 
 
 def test_failed_write_keeps_the_buttons():
@@ -432,3 +433,11 @@ def test_a_broken_pending_file_does_not_stop_the_alerter(tmp_path):
     path = tmp_path / "pending.json"
     path.write_text("{not json")
     assert _alerter(store_path=str(path))._pending == {}
+
+
+def test_the_warn_button_saves_warn():
+    seen = []
+    alerter = _alerter(on_review=lambda *x: seen.append(x))
+    alerter._pending["1-1"] = {"nick": "x"}
+    alerter._dispatch_update(_update("424242", "s:w:1-1"))
+    assert [verdict for _, verdict, _ in seen] == ["warn"]

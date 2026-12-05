@@ -597,8 +597,8 @@ Devin runs with all tools denied (`shildml/devin.py`). Limits:
 
 With `plugins.Shild.telegram.enabled True` (default off), a join the bot
 let in but doubted — the classifier says warn or ban, or the address is
-flagged as a proxy or hosting — is sent to your Telegram chat with **Right**
-and **Wrong** buttons. Right records verdict `allow`, Wrong records `ban`,
+flagged as a proxy or hosting — is sent to your Telegram chat with **Allow**,
+**Warn** and **Ban** buttons. Each records that verdict and does nothing to the user,
 in `data/human_reviews.jsonl` in the same `allow_review` shape `shildmiss`
 writes. A press never bans, silences or ignores anyone, and only presses
 from the configured private chat count (a

@@ -209,7 +209,7 @@ CATALOG: dict[str, list] = {
             question="Ban joins from listed hosts (DroneBL, or an abuse score of 50+)? "
                      "Bans real users once the kill switch is off"),
         Ask("telegram.enabled", tier="plugin", kind="bool", default=False,
-            question="Telegram alerts for doubtful joins, with Right/Wrong buttons? "
+            question="Telegram alerts for doubtful joins, with Allow / Warn / Ban buttons? "
                      "(sends nicks and hosts to Telegram; make a bot with @BotFather first)"),
     ],
     "SpamGuard": [

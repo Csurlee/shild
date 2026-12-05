@@ -32,6 +32,8 @@ import aiohttp
 
 from supybot import log, world
 
+from . import telegram_commands
+
 API_BASE = "https://api.telegram.org"
 
 # Unanswered alerts are kept this long, and at most this many.
@@ -39,9 +41,8 @@ PENDING_MAX_AGE = 7 * 24 * 3600
 PENDING_MAX = 200
 PENDING_RESEND = 5
 
-# callback_data is "s:<a|b>:<alert_id>" -- "a" = Right (allow),
-# "b" = Wrong (ban). Kept far under Telegram's 64-byte limit.
-_VERDICTS = {"a": "allow", "b": "ban"}
+# callback_data is "s:<a|w|b>:<alert_id>": the verdict to save. Kept far under Telegram's 64-byte limit.
+_VERDICTS = {"a": "allow", "w": "warn", "b": "ban"}
 
 # on_review(review_record, verdict, reviewer) -- invoked on the Telegram
 # thread when the configured chat presses a button.
@@ -160,8 +161,9 @@ class TelegramAlerter:
             "chat_id": self.chat_id,
             "text": text,
             "reply_markup": {"inline_keyboard": [[
-                {"text": "Right", "callback_data": f"s:a:{alert_id}"},
-                {"text": "Wrong", "callback_data": f"s:b:{alert_id}"},
+                {"text": "🟢 Allow", "callback_data": f"s:a:{alert_id}"},
+                {"text": "🟡 Warn", "callback_data": f"s:w:{alert_id}"},
+                {"text": "🔴 Ban", "callback_data": f"s:b:{alert_id}"},
             ]]},
         }
 
@@ -352,9 +354,8 @@ class TelegramAlerter:
             self._answered.add(alert_id)
             self._save()
         self._answer(cb.get("id"), f"Saved: {verdict}.")
-        pressed = ("Right → saved as 🟢 ALLOW" if verdict == "allow"
-                   else "Wrong → saved as 🔴 BAN")
-        self._close(message, f"✔️ You answered: {pressed}")
+        self._close(message, f"✔️ You answered: {telegram_commands.mark(verdict)}"
+                             " (saved as your mark, nothing was done to them)")
 
     def _close(self, message: dict, note: str) -> None:
         """Rewrites an alert with `note` under it. Editing the text without

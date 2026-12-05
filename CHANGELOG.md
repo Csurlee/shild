@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.19
+
+- Telegram: alerts now have Allow, Warn and Ban buttons (older alerts keep working). Each only saves your mark.
+
 ## 1.18
 
 - Telegram: unanswered alerts are kept for 7 days across restarts, and `/pending` sends them again.

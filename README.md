@@ -34,7 +34,7 @@ opped) it can't do for you.
 
 ## Version
 
-1.18 -- see [`CHANGELOG.md`](CHANGELOG.md).
+1.19 -- see [`CHANGELOG.md`](CHANGELOG.md).
 
 ## License
 
