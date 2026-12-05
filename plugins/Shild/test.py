@@ -383,6 +383,32 @@ class ShildTestCase(ChannelPluginTestCase):
         self.assertTrue(any("[devin-advice]" in line for line in sent), sent)
         self.assertTrue(all(line.startswith("#advice ") for line in sent), sent)
 
+    def _devin_bans(self, armed, evidence, action="ban"):
+        conf.supybot.plugins.Shild.devin.enabled.setValue(True)
+        conf.supybot.plugins.Shild.devin.banEnabled.setValue(armed)
+        plugin = self.irc.getCallback("Shild")
+        enforced = []
+        plugin._maybe_enforce = lambda *args: enforced.append(args) or True
+        try:
+            self._ask_devin(devin.Advice(True, action, 0.9, "listed"), evidence)
+        finally:
+            del plugin._maybe_enforce
+            conf.supybot.plugins.Shild.devin.banEnabled.setValue(False)
+        return enforced
+
+    def test_devin_bans_only_when_armed_and_rule_met(self):
+        due = evidence_mod.HostEvidence(abuseipdb_score=81)
+        self.assertEqual(self._devin_bans(False, due), [])
+        self.assertEqual(self._devin_bans(True, due, action="warn"), [])
+        self.assertEqual(self._devin_bans(
+            True, evidence_mod.HostEvidence(geo_hosting=True, abuseipdb_score=10)), [])
+        self.assertEqual(self._devin_bans(
+            True, evidence_mod.HostEvidence(abuseipdb_score=81, account_present=True)), [])
+        enforced = self._devin_bans(True, due)
+        self.assertEqual(len(enforced), 1)
+        fused = enforced[0][6]
+        self.assertEqual((fused.action, fused.source), ("ban", "devin"))
+
     def test_devin_not_asked_when_spamguard_already_banned(self):
         conf.supybot.plugins.Shild.devin.enabled.setValue(True)
         ev = evidence_mod.HostEvidence(dnsbl_hits=["example.dnsbl"])

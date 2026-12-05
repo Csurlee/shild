@@ -417,7 +417,7 @@ def test_history_page_reports_cap():
     # matched_count larger than shown rows -> cap note rendered
     html = render.history_page(rows[:1], matched_count=3, max_rows=1,
                                filters=_filters(), options={})
-    assert "showing the newest 1" in html
+    assert "showing the first 1" in html
     assert "page cap 1" in html
 
 
@@ -510,3 +510,87 @@ def test_spamguard_host_watch_and_ignored_host_are_not_would_kban():
                            "target": {"nick": "x", "host": "h"}, "term": "t", "field": "f"})
         row = history.parse_spamguard_line(line)
         assert row.action == expected and row.is_action is False
+
+
+def test_history_forms_carry_the_current_filters():
+    page = render.history_page([_shild_ban_row()], 1, 200,
+                               _filters(plugin="Shild", days=7, include=True), {},
+                               undo_token="u", review_token="tok")
+    back = 'name="back" value="plugin=Shild&amp;days=7&amp;include=1"'
+    assert page.count(back) == 2  # the Undo form and the Right/Wrong form
+
+
+def test_return_filters_keep_only_known_fields():
+    kept = history.return_filters(
+        "plugin=Shild&channel=%23a&flash=x&arg=y&next=http%3A%2F%2Fevil&days=")
+    assert kept == {"plugin": "Shild", "channel": "#a"}
+    assert history.return_filters("//evil.example/panel") == {}
+    assert history.return_filters("") == {}
+
+
+# ---- ban IDs and allow reviews ----
+
+def _allow_row(**kw):
+    defaults = dict(ts=2000.5, network="libera", channel="#windrop",
+                    nick="guest", host="203.0.113.9", plugin="Shild",
+                    action="allow", detail="", outcome="allow",
+                    is_action=False)
+    defaults.update(kw)
+    return history.Row(**defaults)
+
+
+def test_sort_by_id_puts_ids_first_then_newest():
+    rows = [_allow_row(ts=5.0), _shild_ban_row(ban_id=3, ts=9.0),
+            _allow_row(ts=7.0), _shild_ban_row(ban_id=8, ts=1.0)]
+    assert [(r.ban_id, r.ts) for r in history.sort_by_id(rows)] == [
+        (8, 1.0), (3, 9.0), (None, 7.0), (None, 5.0)]
+
+
+def test_id_filter_and_return_filters():
+    rows = [_shild_ban_row(ban_id=3), _shild_ban_row(ban_id=8), _allow_row()]
+    assert [r.ban_id for r in history.filter_rows(rows, ban_id=8, now=3000.0)] == [8]
+    assert history.return_filters("id=8&include=1&x=y") == {"id": "8", "include": "1"}
+
+
+def test_id_column_comes_before_time_and_filter_is_kept():
+    page = render.history_page([_shild_ban_row(ban_id=42)], 1, 200,
+                               _filters(id=42), {}, review_token="tok")
+    assert "<th>ID</th><th>time</th>" in page and "<td>42</td>" in page
+    assert 'name="id" min="1" value="42"' in page
+    assert 'name="back" value="id=42' in page
+
+
+def test_only_shild_allows_get_allow_buttons():
+    page = render.history_page([_allow_row()], 1, 200, _filters(include=True),
+                               {}, review_token="tok")
+    assert "/panel/controls/history/allowreview" in page
+    assert "Should ban" in page
+    for other in (_allow_row(outcome="ignored"), _allow_row(plugin="SpamGuard"),
+                  _allow_row(action="would warn", outcome="warn"),
+                  _shild_ban_row()):
+        assert "allowreview" not in render.history_page(
+            [other], 1, 200, _filters(), {}, review_token="tok")
+    assert "allowreview" not in render.history_page(
+        [_allow_row()], 1, 200, _filters(), {})
+
+
+def test_allow_mark_round_trip_leaves_ban_verdicts_alone(tmp_path):
+    path = tmp_path / "human_reviews.jsonl"
+    row = _allow_row()
+    path.write_text(
+        json.dumps(history.allow_review_record(row, "warn", "me", 1.0)) + "\n"
+        + json.dumps(history.allow_review_record(row, "ban", "me", 2.0)) + "\n")
+    key = history.row_key(row.network, row.channel, row.host, row.ts)
+    assert history.allow_reviews(path) == {key: "ban"}
+    assert history.review_verdicts(path) == {}
+    page = render.history_page([row], 1, 200, _filters(), {},
+                               allow_marks=history.allow_reviews(path))
+    assert "marked: should ban" in page
+
+
+def test_allow_mark_feeds_the_training_script():
+    from scripts import reviews_to_training
+    record = history.allow_review_record(_allow_row(), "ban", "me", 1.0)
+    assert record["target_ts"] == 2000.5 and record["verdict"] == "ban"
+    assert reviews_to_training._match_key(
+        record["network"], record["channel"], record["host"])

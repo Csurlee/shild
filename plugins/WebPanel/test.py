@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import html
 import io
+import re as _re
 import json
 import os
 import re
@@ -340,7 +341,7 @@ class WebPanelHTTPTestCase(_LoggedIn, ChannelHTTPPluginTestCase):
         for path in ("/panel", "/panel/", "/panel/health", "/panel/logs",
                      "/panel/log/libera/%23windrop", "/panel/report",
                      "/panel/scans", "/panel/history", "/panel/audit",
-                     "/panel/stats", "/panel/gate", "/panel/commands",
+                     "/panel/stats", "/panel/gate", "/panel/devin", "/panel/commands",
                      "/panel/controls", "/panel/controls/terms",
                      "/panel/controls/hostbans", "/panel/settings",
                      "/panel/live", "/panel/live/decisions", "/panel/nosuch"):
@@ -386,6 +387,32 @@ class WebPanelHTTPTestCase(_LoggedIn, ChannelHTTPPluginTestCase):
         status, body = _raw_request(
             "GET", "/panel/health", dict(DEFAULT_HEADERS, Cookie=second))
         self.assertEqual((status, body.strip()), (200, b"ok"))
+
+    def test_devin_tab_shows_status_without_running_devin(self):
+        from unittest import mock
+        self.assertNotError("config plugins.WebPanel.enable True")
+        from WebPanel import http as webpanel_http
+        with mock.patch.object(webpanel_http._DEVIN_STATUS, "get",
+                               return_value=(False, "not logged in")):
+            status, body = _raw_request("GET", "/panel/devin", self._auth_headers())
+        self.assertEqual(status, 200)
+        self.assertIn(b"Devin is offline: not logged in", body)
+        self.assertIn(b'<a href="/panel/devin" aria-current="page">devin</a>', body)
+
+    def test_menu_highlights_the_current_tab(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        for path, href in (("/panel/", b"/panel/"), ("/panel/audit?days=7", b"/panel/audit"),
+                           ("/panel/live/decisions", b"/panel/live")):
+            status, body = _raw_request("GET", path, self._auth_headers())
+            self.assertEqual(status, 200, path)
+            self.assertEqual(body.count(b'aria-current="page"'), 1, path)
+            self.assertIn(b'<a href="' + href + b'" aria-current="page">', body, path)
+
+    def test_overview_has_devin_section(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        status, body = _raw_request("GET", "/panel/", self._auth_headers())
+        self.assertEqual(status, 200)
+        self.assertIn(b"<h2>Devin, last 5</h2>", body)
 
     def test_every_page_has_a_logout_button(self):
         self.assertNotError("config plugins.WebPanel.enable True")
@@ -1697,6 +1724,120 @@ class WebPanelWriteTestCase(_LoggedIn, ChannelHTTPPluginTestCase):
             spamguard._host_bans = original
             self.irc.state.channels.pop("#undo", None)
 
+    def test_devin_review_saves_only_a_mark(self):
+        import json as _json
+        from pathlib import Path as _P
+        from unittest import mock
+        from WebPanel import http as webpanel_http
+        self.assertNotError("config plugins.WebPanel.enable True")
+        self.assertNotError("config plugins.WebPanel.writeEnabled True")
+        log = _P(self._tmpdir) / "devin_advice.jsonl"
+        log.write_text(_json.dumps({
+            "ts": 1.5, "host": "h.example", "network": "test", "ok": True,
+            "action": "ban"}) + "\n")
+        marks = _P(self._tmpdir) / "devin_reviews.jsonl"
+        cls = type(self.irc.getCallback("WebPanel"))
+        with mock.patch.object(cls, "devin_log_path", return_value=str(log)), \
+                mock.patch.object(webpanel_http._DEVIN_STATUS, "get",
+                                  return_value=(True, "")):
+            _status, page = _raw_request("GET", "/panel/devin", self._auth_headers())
+            token = _re.search(rb'name="csrf" value="([^"]*)">'
+                               rb'<button type="submit" name="verdict"', page).group(1)
+
+            def post(key, csrf_token):
+                form = urllib.parse.urlencode(
+                    {"key": key, "verdict": "warn", "csrf": csrf_token}).encode()
+                return _exchange(
+                    "POST", "/panel/controls/devin/review", body=form,
+                    headers=dict(self._auth_headers(), Origin="http://127.0.0.1:8080",
+                                 **{"Content-Type": "application/x-www-form-urlencoded",
+                                    "Content-Length": str(len(form))}))[2]["Location"]
+
+            self.assertIn("flash=csrf_expired", post("1.5|h.example", "bad"))
+            self.assertIn("flash=devin_unknown", post("9.0|nope", token.decode()))
+            self.assertFalse(marks.exists())
+            self.assertIn("flash=devin_reviewed", post("1.5|h.example", token.decode()))
+            _status, page = _raw_request("GET", "/panel/devin", self._auth_headers())
+        self.assertIn(b"<strong>warn (Devin wrong)</strong>", page)
+        self.assertEqual(_json.loads(marks.read_text())["verdict"], "warn")
+
+    def test_devin_ban_button_arms_only_with_confirmation(self):
+        from unittest import mock
+        from WebPanel import http as webpanel_http
+        self.assertNotError("config plugins.WebPanel.enable True")
+        self.assertNotError("config plugins.WebPanel.writeEnabled True")
+        node = conf.supybot.plugins.Shild.devin.banEnabled
+        self.assertFalse(node())
+        with mock.patch.object(webpanel_http._DEVIN_STATUS, "get",
+                               return_value=(True, "")):
+            _status, page = _raw_request("GET", "/panel/devin", self._auth_headers())
+            self.assertIn(b"Disarmed (advice only)", page)
+            token = _re.search(rb'name="csrf" value="([^"]*)"><label class="dangerous',
+                               page).group(1).decode()
+
+            def post(**extra):
+                form = urllib.parse.urlencode(dict(
+                    {"key": "devin_ban", "value": "true", "back": "devin",
+                     "csrf": token}, **extra)).encode()
+                return _exchange(
+                    "POST", "/panel/controls/killswitch", body=form,
+                    headers=dict(self._auth_headers(), Origin="http://127.0.0.1:8080",
+                                 **{"Content-Type": "application/x-www-form-urlencoded",
+                                    "Content-Length": str(len(form))}))[2]["Location"]
+
+            try:
+                self.assertIn("/panel/devin?flash=confirmation_required", post())
+                self.assertFalse(node())
+                self.assertIn("/panel/devin?flash=killswitch_set", post(confirm="1"))
+                self.assertTrue(node())
+            finally:
+                node.setValue(False)
+
+    def test_allow_review_saves_only_a_mark(self):
+        import json as _json
+        from pathlib import Path as _P
+        from unittest import mock
+        self.assertNotError("config plugins.WebPanel.enable True")
+        self.assertNotError("config plugins.WebPanel.writeEnabled True")
+        shadow = _P(self._tmpdir) / "allow_shadow.jsonl"
+        shadow.write_text(_json.dumps({
+            "source": "limnoria-shadow", "ts": 2.5, "network": "test",
+            "channel": "#a", "nick": "n", "host": "h.example",
+            "fused": {"action": "allow"}}) + "\n")
+        marks = _P(self._tmpdir) / "allow_marks.jsonl"
+        cls = type(self.irc.getCallback("WebPanel"))
+        with mock.patch.object(cls, "shadow_data_path", return_value=str(shadow)), \
+                mock.patch.object(cls, "human_reviews_path", return_value=str(marks)), \
+                mock.patch.object(cls, "shild_callback", return_value=object()):
+            _status, page = _raw_request(
+                "GET", "/panel/history?include=1&host=x", self._auth_headers())
+            form_html = page.split(b"history/allowreview", 1)[1]
+            token = _re.search(rb'name="csrf" value="([^"]*)"', form_html).group(1)
+
+            def post(key, csrf_token, verdict="ban"):
+                form = urllib.parse.urlencode(
+                    {"key": key, "verdict": verdict, "csrf": csrf_token,
+                     "back": "include=1"}).encode()
+                return _exchange(
+                    "POST", "/panel/controls/history/allowreview", body=form,
+                    headers=dict(self._auth_headers(), Origin="http://127.0.0.1:8080",
+                                 **{"Content-Type": "application/x-www-form-urlencoded",
+                                    "Content-Length": str(len(form))}))[2]["Location"]
+
+            ignored = list(conf.supybot.plugins.Shild.ignoreList())
+            key = "test|#a|h.example|2.5"
+            self.assertIn("flash=csrf_expired", post(key, "bad"))
+            self.assertIn("flash=allow_unknown", post("test|#a|nope|2.5", token.decode()))
+            self.assertIn("flash=invalid_input", post(key, token.decode(), "kill"))
+            self.assertFalse(marks.exists())
+            location = post(key, token.decode())
+            self.assertIn("flash=allow_reviewed", location)
+            self.assertIn("include=1", location)
+            saved = _json.loads(marks.read_text())
+            self.assertEqual((saved["verdict"], saved["ban_id"], saved["target_ts"]),
+                             ("ban", None, 2.5))
+            self.assertEqual(list(conf.supybot.plugins.Shild.ignoreList()), ignored)
+
     def test_history_review_right_wrong_round_trip(self):
         """The history page's Right/Wrong buttons -- the web twin of the
         owner-only `shildreview` -- through the real POST route: same
@@ -1754,9 +1895,18 @@ class WebPanelWriteTestCase(_LoggedIn, ChannelHTTPPluginTestCase):
             self.assertIsNotNone(m, "no review-scoped CSRF token on page")
             token = html.unescape(m.group(1))
 
-            status, _ = self._post("/panel/controls/history/review", {
-                "ban_id": "7", "verdict": "wrong", "csrf": token})
+            form_body = urllib.parse.urlencode({
+                "ban_id": "7", "verdict": "wrong", "csrf": token,
+                "back": "plugin=Shild"}).encode("utf-8")
+            status, _, headers = _exchange(
+                "POST", "/panel/controls/history/review",
+                headers=dict(self._auth_headers(), Origin="http://127.0.0.1:8080",
+                             **{"Content-Type": "application/x-www-form-urlencoded",
+                                "Content-Length": str(len(form_body))}),
+                body=form_body)
             self.assertEqual(status, 303)
+            self.assertTrue(headers["Location"].startswith(
+                "/panel/history?plugin=Shild&flash="), headers["Location"])
             reviews = [_json.loads(line)
                        for line in rev_path.read_text().splitlines()]
             self.assertEqual(len(reviews), 1)

@@ -92,6 +92,8 @@ session; any other request without one is redirected to the login page.
 | `/panel/audit` | The panel's own write-action log, newest first — every change made through `/panel/controls/...` (who, from which IP, what, and the details as `key=value` pairs). Filter by `?action=`, `?actor=`, `?days=`. |
 | `/panel/stats` | Per-channel ChannelStats counts, a 7×24 activity heatmap, and a background-refreshed near-miss/distribution summary. |
 | `/panel/gate` | The pre/post-evidence-gate A/B report over the whole corpus (background-refreshed). |
+| `/panel/history` (IDs) | The ID column is the Shild ban ID; rows with one come first, highest first, the rest newest first, and the ID box filters to one ban. With "include non-actions" ticked, each Shild allow can be marked Right, Should warn or Should ban; the mark goes to `human_reviews.jsonl` for training and changes no ban. |
+| `/panel/devin` | The "Devin banning" arm/disarm button (also on controls), Devin's second opinions, newest 100, and whether Devin is online: the program is logged in and `api.devin.ai` is reachable, checked at most once a minute with `devin auth status` (no model call). Each answer can be marked with the right call, Allow, Warn or Ban (needs `writeEnabled`); marks go to `devin_reviews.jsonl` beside the log, change no ban, and the newest six are shown to Devin as examples. |
 | `/panel/commands` | Every loaded plugin's commands with parsed docstring help — respects the same `public` gating the patched IRC `list` command enforces. |
 | `/panel/live` | Index of channels available for live preview, with parted annotations. |
 | `/panel/live/decisions` | Cross-network live decision feed (Shild's recent join/message events). |

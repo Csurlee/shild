@@ -259,10 +259,19 @@ conf.registerGlobalValue(
     Shild.devin, "enabled",
     registry.Boolean(False, _(
         """Ask the Devin CLI for a second opinion on joins the classifier
-        is unsure about but whose host checks found something. ADVICE ONLY:
-        the answer is logged and relayed, never enforced. Sends nick,
-        ident, host and host-check results (no message text) to Devin's
-        cloud service.""")),
+        is unsure about, where the host checks found something or the ban
+        rule is met. The answer is logged and relayed; it bans only if
+        devin.banEnabled is on. Sends nick, ident, host, classifier scores
+        and host-check results (no message text) to Devin's cloud
+        service.""")),
+)
+conf.registerGlobalValue(
+    Shild.devin, "banEnabled",
+    registry.Boolean(False, _(
+        """Armed: a Devin "ban" answer that also meets the ban rule
+        (classifier says ban, DroneBL listing, or an IP score of 50+) is
+        enforced like any Shild ban, behind the same kill switch,
+        observe-only and op checks.""")),
 )
 conf.registerGlobalValue(
     Shild.devin, "model",

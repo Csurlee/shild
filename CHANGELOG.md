@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.16
+
+- Web panel: Devin tab (online status, answers, your marks), overview shows the last 5 answers, active tab highlighted, menu wraps instead of scrolling.
+- Web panel history: ban ID column and filter, filters kept after Right/Wrong/Undo, Shild allow decisions can be marked right, should warn or should ban.
+- Devin second opinion: receives all classifier and host-check data and your marked examples. New `devin.banEnabled` switch (off by default) lets a Devin answer ban when the ban rule is met.
+- Install: the example secrets file now ships in `contrib/`; the daily scripts find their own folder.
+- Docs: `docs/INSTALL.md` is now a full step-by-step install guide.
+
 ## 1.15
 
 - Web panel: login page, dashboard, settings editor, audit log, action history with undo, known bad

@@ -102,6 +102,18 @@ GLOBAL_SWITCHES: tuple[GlobalSwitch, ...] = (
         to_false_action_label="Disable X-fallback (make inert)",
         dangerous_value=True,
     ),
+    GlobalSwitch(
+        key="devin_ban",
+        plugin="Shild",
+        path=("devin", "banEnabled"),
+        label="Devin banning",
+        true_means_armed=True,
+        true_state_label="ARMED (Devin can ban)",
+        false_state_label="Disarmed (advice only)",
+        to_true_action_label="Arm Devin banning",
+        to_false_action_label="Disarm Devin banning",
+        dangerous_value=True,
+    ),
 )
 
 _GLOBAL_SWITCHES_BY_KEY = {s.key: s for s in GLOBAL_SWITCHES}
@@ -286,6 +298,11 @@ FLASH: dict[str, tuple[str, str]] = {
     "review_incomplete": ("err", "The record for ban {arg} is incomplete."),
     "review_unwritable": ("err", "Could not save the review for ban {arg}; nothing was changed."),
     "review_already": ("err", "{arg}."),
+    "allow_reviewed": ("ok", "Saved: the right call was {arg}."),
+    "allow_unknown": ("err", "That decision is no longer listed."),
+    "devin_reviewed": ("ok", "Saved: the right call was {arg}."),
+    "devin_unknown": ("err", "That Devin answer is no longer listed."),
+    "devin_unwritable": ("err", "Could not save the mark; nothing was changed."),
     "hostban_removed": ("ok", "Host-ban record for {arg} removed."),
     "hostban_not_found": ("err", "No host-ban record for {arg}."),
     "term_not_found": ("err", "No term found with that id."),

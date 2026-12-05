@@ -327,6 +327,25 @@ class WebPanel(callbacks.Plugin):
                 pass
         return _DEFAULT_SHILD_ENFORCEMENT_LOG_PATH
 
+    def devin_log_path(self) -> str:
+        """Path to Shild's devin_advice.jsonl for /panel/devin."""
+        shild_group = getattr(conf.supybot.plugins, "Shild", None)
+        if shild_group is not None:
+            try:
+                return shild_group.devin.logPath()
+            except AttributeError:
+                pass
+        return "data/devin_advice.jsonl"
+
+    def devin_enabled(self) -> bool:
+        shild_group = getattr(conf.supybot.plugins, "Shild", None)
+        if shild_group is not None:
+            try:
+                return bool(shild_group.devin.enabled())
+            except AttributeError:
+                pass
+        return False
+
     def shild_silence_log_path(self) -> str:
         """Path to data/silence_actions.jsonl (Shild's warn-tier
         quiet/ban records) for /panel/history -- same pattern."""

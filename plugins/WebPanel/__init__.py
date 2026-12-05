@@ -8,7 +8,7 @@ docstring for the full read/write boundary.
 import supybot
 from supybot import world
 
-__version__ = "1.15"
+__version__ = "1.16"
 __author__ = supybot.authors.unknown
 __contributors__ = {}
 __url__ = "https://github.com/Csurlee/shild"
@@ -18,6 +18,7 @@ from . import sessions
 from . import secrets
 from . import logs
 from . import render
+from . import devinview
 from . import scoreboard
 from . import stats
 from . import csrf
@@ -51,6 +52,7 @@ reload(sessions)
 reload(secrets)
 reload(logs)
 reload(scoreboard)
+reload(devinview)
 reload(render)
 reload(stats)
 reload(csrf)

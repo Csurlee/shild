@@ -566,13 +566,27 @@ history behind that rule.
 | `shild_ban_ids.json` | Persisted counter for the `[ID: N]` shown in every real kick message. |
 | `models/shild_v2.npz` | The trained classifier artifact. |
 
-## Devin second opinion (advice only)
+## Devin second opinion
 
 With `plugins.Shild.devin.enabled True`, a join that the classifier is unsure
-about, from a host whose checks found something, is also sent to the Devin CLI
-(nick, ident, host, channel and check results; no message text -- this leaves
-your machine). The answer appears as `[devin-advice]` in the relay channel and
-in `data/devin_advice.jsonl`. It never bans, silences or changes a decision.
+about is also sent to the Devin CLI when its host checks found something or the
+ban rule is met. Devin gets nick, ident, host, channel, the classifier's scores
+and every host check result (no message text -- this leaves your machine). The
+answer appears as `[devin-advice]` in the relay channel and in
+`data/devin_advice.jsonl`, with what was sent.
+
+Ban rule: the classifier says ban, or DroneBL lists the host, or an AbuseIPDB,
+IPQS or Scamalytics score is 50 or more. Trusted cloaks and services accounts
+are never due.
+
+Your marks on the devin tab (the right call: allow, warn or ban) become
+examples: the newest six go with each new question as check results, classifier
+verdict and your call, without nick, ident, host, IP, channel or network.
+
+Devin bans only while `devin.banEnabled` is on (default off; "Devin banning" on
+the panel), it answers ban, and the rule is met. The ban goes through the normal
+Shild path, so the kill switch, observe-only list and op check still apply.
+
 Devin runs with all tools denied (`shildml/devin.py`). Limits:
 `devin.maxPerHour`, `devin.maxPerDay`. Requires `~/.local/bin/devin`, logged in.
 

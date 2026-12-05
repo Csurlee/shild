@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional
@@ -100,6 +101,60 @@ def review_verdicts(path) -> dict:
                 "note": _str(rec.get("note")),
             }
     return out
+
+
+# A mark on a Shild "allow" decision lives in the same human reviews file as
+# the ban verdicts, with ban_id None, so scripts/reviews_to_training.py picks
+# it up and review_verdicts / the scoreboard (ban IDs only) ignore it.
+ALLOW_REVIEW_KIND = "allow_review"
+ALLOW_VERDICTS = ("allow", "warn", "ban")
+
+
+def is_allow_row(row: "Row") -> bool:
+    """A Shild decision to let someone in -- the rows that can be marked."""
+    return (row.plugin == "Shild" and not row.is_action and bool(row.host)
+            and row.outcome == "allow" and row.action == "allow")
+
+
+def row_key(network: str, channel: str, host: str, ts: float) -> str:
+    return f"{network}|{channel}|{host}|{float(ts)!r}"
+
+
+def allow_review_record(row: "Row", verdict: str, reviewer: str,
+                        now: float) -> dict:
+    return {
+        "ts": now, "target_ts": row.ts, "ban_id": None,
+        "kind": ALLOW_REVIEW_KIND, "network": row.network,
+        "channel": row.channel, "nick": row.nick, "host": row.host,
+        "verdict": verdict, "original_fused_action": "allow",
+        "reviewer": reviewer, "note": "",
+    }
+
+
+def allow_reviews(path) -> dict:
+    """{row_key: verdict} for marked allow decisions; the latest mark wins."""
+    out = {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        rec = _loads(line)
+        if not isinstance(rec, dict) or rec.get("kind") != ALLOW_REVIEW_KIND:
+            continue
+        ts = rec.get("target_ts")
+        verdict = rec.get("verdict")
+        if not isinstance(ts, (int, float)) or verdict not in ALLOW_VERDICTS:
+            continue
+        out[row_key(_str(rec.get("network")), _str(rec.get("channel")),
+                    _str(rec.get("host")), ts)] = verdict
+    return out
+
+
+def sort_by_id(rows: Iterable["Row"]) -> List["Row"]:
+    """Rows with a ban ID first, highest ID first; the rest newest first."""
+    return sorted(rows, reverse=True, key=lambda r: (
+        r.ban_id is not None, r.ban_id or 0, r.ts))
 
 
 def _loads(line: str):
@@ -253,10 +308,24 @@ def dedupe_shadow_actions(rows: Iterable[Row]) -> List[Row]:
     return out
 
 
+# The history page's filter fields, in the order its GET form sends them.
+FILTER_FIELDS = ("id", "network", "channel", "plugin", "outcome", "days",
+                 "include")
+
+
+def return_filters(query: str) -> dict:
+    """The filters to return to after a history-page action, read from the
+    form's "back" field. Only known field names survive, so the value can
+    narrow the list but never change where the redirect goes."""
+    return {k: v for k, v in urllib.parse.parse_qsl(query or "")
+            if k in FILTER_FIELDS and v}
+
+
 def filter_rows(rows: Iterable[Row], *, network: "Optional[str]" = None,
                 channel: "Optional[str]" = None, plugin: "Optional[str]" = None,
                 outcome: "Optional[str]" = None, days: "Optional[int]" = None,
                 include_non_actions: bool = True,
+                ban_id: "Optional[int]" = None,
                 now: "Optional[float]" = None) -> List[Row]:
     """Applies the page's filters and returns matches newest-first.
     `days` <= 0/None means no time cutoff. Empty-string filter values
@@ -266,6 +335,8 @@ def filter_rows(rows: Iterable[Row], *, network: "Optional[str]" = None,
     out = []
     for r in rows:
         if not include_non_actions and not r.is_action:
+            continue
+        if ban_id is not None and r.ban_id != ban_id:
             continue
         if network and r.network != network:
             continue

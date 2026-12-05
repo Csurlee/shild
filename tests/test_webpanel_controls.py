@@ -72,8 +72,8 @@ def test_parse_bool_rejects_garbage_and_empty():
 
 # --- allowlist pinning ------------------------------------------------------
 
-def test_global_switches_has_exactly_three_entries():
-    assert len(GLOBAL_SWITCHES) == 3
+def test_global_switches_has_exactly_four_entries():
+    assert len(GLOBAL_SWITCHES) == 4
 
 
 def test_global_switches_keys_are_unique():
@@ -83,11 +83,11 @@ def test_global_switches_keys_are_unique():
 
 def test_global_switches_polarity_is_exactly_expected():
     # The load-bearing regression test for the polarity design decision:
-    # both killSwitches are True=safe, the X-fallback switch is
-    # True=armed. If this table ever gets edited carelessly, this must
+    # both killSwitches are True=safe, the X-fallback and Devin-ban
+    # switches are True=armed. If this table ever gets edited carelessly, this must
     # fail loudly rather than silently mislabel a switch in the UI.
     polarities = [s.true_means_armed for s in GLOBAL_SWITCHES]
-    assert polarities == [False, False, True]
+    assert polarities == [False, False, True, True]
 
 
 def test_global_switch_by_key_resolves_and_misses_cleanly():

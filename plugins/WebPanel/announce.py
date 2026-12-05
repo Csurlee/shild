@@ -131,7 +131,8 @@ def networks_for(action: str, detail: "Optional[dict]") -> "Optional[tuple[str, 
     if action == "channel_toggle_set":
         network = detail.get("network")
         return (str(network),) if network else None
-    if action in ("history_undo", "history_review"):
+    if action in ("history_undo", "history_review", "devin_review",
+                  "allow_review"):
         network = detail.get("network")
         return (str(network),) if network else None
     if action == "settings_set":
@@ -240,6 +241,12 @@ def message_for(action: str, actor: str, detail: "Optional[dict]") -> "Optional[
             suffix = ", unban status unknown"
         line = (f"{who} marked Shild ban {_clean(detail.get('ban_id'))} "
                 f"{_clean(detail.get('verdict'))}{suffix}")
+    elif action == "devin_review":
+        line = (f"{who} marked the right call on {_clean(detail.get('host'))}: "
+                f"{_clean(detail.get('verdict'))}")
+    elif action == "allow_review":
+        line = (f"{who} marked an allowed join of {_clean(detail.get('host'))}: "
+                f"right call {_clean(detail.get('verdict'))}")
     elif action == "hostban_removed":
         line = f"{who} removed SpamGuard host-ban record for {_clean(detail.get('host'))}"
     elif action == "settings_set":

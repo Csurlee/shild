@@ -113,6 +113,7 @@ CATALOG: dict[str, list] = {
         Skip("ollama.timeout", "internal tuning"),
         Skip("protection.observeOnlyChannels", "per-deployment choice; set via @config"),
         Skip("devin.enabled", "opt-in, sends join data to a cloud service; enable via @config"),
+        Skip("devin.banEnabled", "safety switch, off; arm it from the web panel"),
         Skip("devin.model", "internal tuning"),
         Skip("devin.timeout", "internal tuning"),
         Skip("devin.maxPerHour", "internal tuning"),

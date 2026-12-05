@@ -17,7 +17,7 @@
 # threshold below is shadow-row volume alone.
 set -uo pipefail
 
-SHILD_PY=/home/Csurlee/shild
+SHILD_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$SHILD_PY/runtime/daily_checkin.log"
 
 # ~588 rows/day was observed historically on the (now-retired) Eggdrop

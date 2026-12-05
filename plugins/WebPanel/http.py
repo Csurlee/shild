@@ -42,13 +42,19 @@ from typing import Iterable
 
 from supybot import conf, httpserver, ircutils, log, registry, world
 
-from . import audit, audit_view, auth, controls, csrf, dashboard, gateview, history, logs, parted, render, scoreboard, sessions, settings, stats
+from . import audit, audit_view, auth, controls, csrf, dashboard, devinview, gateview, history, logs, parted, render, scoreboard, sessions, settings, stats
+from shildml import devin
+
 from .secrets import CredentialWatcher
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LOG_INDEX_TTL_SECS = 30.0
 _MIN_LOG_TAIL_N = 50
 _MAX_SCANS_N = 100
+# /panel/devin: newest answers shown, and the once-a-minute status check.
+_DEVIN_ROWS = 100
+_DEVIN_STATUS = devinview.Cache(lambda: devinview.check(devin.find_binary()))
+
 # Rows audit_view.recent() reads for /panel/audit -- the page-size cap
 # (auditMaxRows) limits what's rendered; this bounds what's read so a
 # narrow filter still sees a useful window (same split as history.py).
@@ -99,6 +105,9 @@ def _write(
     logout = getattr(handler, "_webpanel_logout", None)
     if logout and content_type.startswith("text/html"):
         body = body.replace(render.LOGOUT_MARKER, logout, 1)
+    tab = getattr(handler, "_webpanel_tab", None)
+    if tab is not None and content_type.startswith("text/html"):
+        body = render.mark_active(body, tab)
     handler.send_response(status)
     handler.send_header("Content-Type", content_type)
     handler.send_header("Content-Length", str(len(body)))
@@ -235,6 +244,7 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
         # A keep-alive connection reuses one handler for several requests.
         handler._webpanel_user = None
         handler._webpanel_logout = None
+        handler._webpanel_tab = None
 
     def _host_ok(self, handler, write_content: bool) -> bool:
         allowed_hosts = set(self._plugin.registryValue("allowedHosts"))
@@ -277,6 +287,7 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
             self._redirect(handler, "/panel/login")
             return False
         handler._webpanel_user = user
+        handler._webpanel_tab = path
         handler._webpanel_logout = render.logout_form(self._csrf.issue("logout"))
         return True
 
@@ -382,8 +393,9 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
         return render.flash_banner(level, message)
 
     def _redirect(self, handler, location: str, code: "str | None" = None,
-                  arg: "str | None" = None) -> None:
-        query: dict[str, str] = {}
+                  arg: "str | None" = None,
+                  keep: "dict | None" = None) -> None:
+        query: dict[str, str] = dict(keep or {})
         if code:
             query["flash"] = code
         if arg:
@@ -461,6 +473,9 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
         return True
 
     def _route_post(self, handler, clean_path: str, form) -> None:
+        if clean_path == "/controls/devin/review":
+            self._post_devin_review(handler, form)
+            return
         if clean_path == "/controls/killswitch":
             self._post_killswitch(handler, form)
             return
@@ -475,6 +490,9 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
             return
         if clean_path == "/controls/history/review":
             self._post_history_review(handler, form)
+            return
+        if clean_path == "/controls/history/allowreview":
+            self._post_allow_review(handler, form)
             return
         if clean_path == "/controls/hostbans/remove":
             self._post_hostban_remove(handler, form)
@@ -491,30 +509,34 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
         _write(handler, 405, "text/plain; charset=utf-8", b"Method not allowed.")
 
     def _post_killswitch(self, handler, form) -> None:
+        # The devin tab has its own copy of one button; the value only picks
+        # between two fixed pages.
+        back = ("/panel/devin" if form.getfirst("back") == "devin"
+                else "/panel/controls")
         if not self._csrf_ok(form, "controls"):
-            self._redirect(handler, "/panel/controls", "csrf_expired")
+            self._redirect(handler, back, "csrf_expired")
             return
         switch = controls.global_switch_by_key(form.getfirst("key", "") or "")
         if switch is None:
-            self._redirect(handler, "/panel/controls", "invalid_input", "key")
+            self._redirect(handler, back, "invalid_input", "key")
             return
         value = controls.parse_bool(form.getfirst("value"))
         if value is None:
-            self._redirect(handler, "/panel/controls", "invalid_input", "value")
+            self._redirect(handler, back, "invalid_input", "value")
             return
         if value == switch.dangerous_value and form.getfirst("confirm") != "1":
-            self._redirect(handler, "/panel/controls", "confirmation_required")
+            self._redirect(handler, back, "confirmation_required")
             return
         node = self._resolve_toggle_node(switch.plugin, switch.path)
         if node is None:
-            self._redirect(handler, "/panel/controls", "plugin_not_loaded", switch.plugin)
+            self._redirect(handler, back, "plugin_not_loaded", switch.plugin)
             return
         node.setValue(value)
         self._record_audit(
             handler, action="killswitch_set",
             detail={"key": switch.key, "value": value},
         )
-        self._redirect(handler, "/panel/controls", "killswitch_set")
+        self._redirect(handler, back, "killswitch_set")
 
     def _post_ignore(self, handler, form) -> None:
         if not self._csrf_ok(form, "controls"):
@@ -653,15 +675,16 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
 
     def _post_history_undo(self, handler, form) -> None:
         back = "/panel/history"
+        keep = history.return_filters(form.getfirst("back", "") or "")
         if not self._csrf_ok(form, "history-undo"):
-            self._redirect(handler, back, "csrf_expired")
+            self._redirect(handler, back, "csrf_expired", keep=keep)
             return
         network = (form.getfirst("network", "") or "").strip()
         channel = (form.getfirst("channel", "") or "").strip()
         host = (form.getfirst("host", "") or "").strip()
         ok, code = self._plugin.request_unban(network, channel, host)
         if not ok:
-            self._redirect(handler, back, code, "request")
+            self._redirect(handler, back, code, "request", keep=keep)
             return
         # Undo also forgets the host in SpamGuard's ban history, so it is not
         # announced as a known bad host again. Not found is fine.
@@ -672,7 +695,7 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
             handler, action="history_undo",
             detail={"network": network, "channel": channel, "host": host},
         )
-        self._redirect(handler, back, code, host)
+        self._redirect(handler, back, code, host, keep=keep)
 
     def _post_history_review(self, handler, form) -> None:
         """The history page's Right/Wrong buttons on Shild bans -- the web
@@ -686,29 +709,91 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
         here is file I/O and the lock-guarded ignoreList write, both
         already proven safe on this thread (web_add_ignore)."""
         back = "/panel/history"
+        keep = history.return_filters(form.getfirst("back", "") or "")
         if not self._csrf_ok(form, "history-review"):
-            self._redirect(handler, back, "csrf_expired")
+            self._redirect(handler, back, "csrf_expired", keep=keep)
             return
         try:
             ban_id = int(form.getfirst("ban_id", "") or "")
         except (TypeError, ValueError):
-            self._redirect(handler, back, "invalid_input", "ban_id")
+            self._redirect(handler, back, "invalid_input", "ban_id", keep=keep)
             return
         verdict = (form.getfirst("verdict", "") or "").strip().lower()
         if verdict not in ("right", "wrong"):
-            self._redirect(handler, back, "invalid_input", "verdict")
+            self._redirect(handler, back, "invalid_input", "verdict", keep=keep)
             return
         shild = self._plugin.shild_callback()
         if shild is None:
-            self._redirect(handler, back, "plugin_not_loaded", "Shild")
+            self._redirect(handler, back, "plugin_not_loaded", "Shild", keep=keep)
             return
         ok, code, arg, detail = shild.web_review_ban(
             ban_id, verdict, self._actor(handler))
         if not ok:
-            self._redirect(handler, back, code, arg)
+            self._redirect(handler, back, code, arg, keep=keep)
             return
         self._record_audit(handler, action="history_review", detail=detail)
-        self._redirect(handler, back, code, arg)
+        self._redirect(handler, back, code, arg, keep=keep)
+
+    def _post_allow_review(self, handler, form) -> None:
+        """Marks one logged Shild "allow" as right, should-warn or
+        should-ban. Appends to the human reviews file and nothing else: no
+        ban, no ignore-list change."""
+        back = "/panel/history"
+        keep = history.return_filters(form.getfirst("back", "") or "")
+        if not self._csrf_ok(form, "history-review"):
+            self._redirect(handler, back, "csrf_expired", keep=keep)
+            return
+        verdict = (form.getfirst("verdict", "") or "").strip().lower()
+        if verdict not in history.ALLOW_VERDICTS:
+            self._redirect(handler, back, "invalid_input", "verdict", keep=keep)
+            return
+        key = form.getfirst("key", "") or ""
+        row = next((r for r in self._load_history_rows()
+                    if history.is_allow_row(r) and key == history.row_key(
+                        r.network, r.channel, r.host, r.ts)), None)
+        if row is None:
+            self._redirect(handler, back, "allow_unknown", keep=keep)
+            return
+        record = history.allow_review_record(
+            row, verdict, self._actor(handler), time.time())
+        try:
+            with open(self._plugin.human_reviews_path(), "a",
+                      encoding="utf-8") as handle:
+                handle.write(json.dumps(record) + "\n")
+        except OSError:
+            self._redirect(handler, back, "devin_unwritable", keep=keep)
+            return
+        self._record_audit(handler, action="allow_review", detail={
+            "network": row.network, "host": row.host, "verdict": verdict})
+        self._redirect(handler, back, "allow_reviewed", verdict, keep=keep)
+
+    def _post_devin_review(self, handler, form) -> None:
+        """The owner's call (allow/warn/ban) on a Devin answer: appends to
+        devin_reviews.jsonl and nothing else."""
+        back = "/panel/devin"
+        if not self._csrf_ok(form, "devin-review"):
+            self._redirect(handler, back, "csrf_expired")
+            return
+        verdict = (form.getfirst("verdict", "") or "").strip().lower()
+        if verdict not in devin.VALID_ACTIONS:
+            self._redirect(handler, back, "invalid_input", "verdict")
+            return
+        log_path = self._plugin.devin_log_path()
+        key = form.getfirst("key", "") or ""
+        record = devinview.find(log_path, key, _DEVIN_ROWS)
+        if record is None:
+            self._redirect(handler, back, "devin_unknown")
+            return
+        try:
+            devinview.add_review(devinview.reviews_path(log_path), key, verdict,
+                                 self._actor(handler))
+        except OSError:
+            self._redirect(handler, back, "devin_unwritable")
+            return
+        self._record_audit(handler, action="devin_review", detail={
+            "network": record.get("network"), "host": record.get("host"),
+            "verdict": verdict})
+        self._redirect(handler, back, "devin_reviewed", verdict)
 
     def _post_hostban_remove(self, handler, form) -> None:
         back = "/panel/controls/hostbans"
@@ -856,6 +941,10 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
             self._route_stats(handler, write_content)
             return
 
+        if clean_path in ("/devin", "/devin/"):
+            self._route_devin(handler, params, write_content)
+            return
+
         if clean_path in ("/gate", "/gate/"):
             self._route_gate(handler, write_content)
             return
@@ -935,7 +1024,11 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
             recent, now,
             board=render.scoreboard_section(scoreboard.build(
                 scoreboard.load_bans(self._plugin.shild_enforcement_log_path()),
-                history.review_verdicts(self._plugin.human_reviews_path()))))
+                history.review_verdicts(self._plugin.human_reviews_path()))
+            ) + render.devin_recent_section(
+                devinview.recent(self._plugin.devin_log_path(), 5),
+                devinview.load_reviews(
+                    devinview.reviews_path(self._plugin.devin_log_path()))))
         _write(handler, 200, "text/html; charset=utf-8",
                render.page("WebPanel", "Dashboard", top + body), write_content)
 
@@ -1000,7 +1093,13 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
             days = int(_first("days") or 0)
         except (TypeError, ValueError):
             days = 0
+        try:
+            ban_id = int(_first("id") or 0)
+        except (TypeError, ValueError):
+            ban_id = 0
+        ban_id = ban_id if ban_id > 0 else None
         filters = {
+            "id": ban_id or "",
             "network": _first("network") or "",
             "channel": _first("channel") or "",
             "plugin": _first("plugin") or "",
@@ -1025,7 +1124,9 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
             outcome=filters["outcome"] or None,
             days=days or None,
             include_non_actions=filters["include"],
+            ban_id=ban_id,
         )
+        matched = history.sort_by_id(matched)
         can_undo = bool(self._plugin.registryValue("writeEnabled"))
         undo_token = self._csrf.issue("history-undo") if can_undo else ""
         # Right/Wrong review buttons on Shild bans (2026-12-04) -- a
@@ -1041,10 +1142,29 @@ class WebPanelCallback(httpserver.SupyHTTPServerCallback):
         body = self._flash_html(params) + render.history_page(
             matched[:max_rows], matched_count=len(matched), max_rows=max_rows,
             filters=filters, options=options, undo_token=undo_token,
-            review_token=review_token, reviews=reviews)
+            review_token=review_token, reviews=reviews,
+            allow_marks=history.allow_reviews(self._plugin.human_reviews_path()))
         _write(handler, 200, "text/html; charset=utf-8",
                render.page("WebPanel: history", "Action history", body),
                write_content)
+
+    def _route_devin(self, handler, params: dict, write_content: bool) -> None:
+        online, reason = _DEVIN_STATUS.get()
+        log_path = self._plugin.devin_log_path()
+        token = (self._csrf.issue("devin-review")
+                 if self._plugin.registryValue("writeEnabled") else "")
+        switch = controls.global_switch_by_key("devin_ban")
+        node = self._resolve_toggle_node(switch.plugin, switch.path)
+        switch_html = render.devin_switch(
+            switch, None if node is None else bool(node()),
+            self._csrf.issue("controls") if token else "")
+        body = self._flash_html(params) + render.devin_page(
+            online, reason, self._plugin.devin_enabled(),
+            devinview.recent(log_path, _DEVIN_ROWS), token=token,
+            reviews=devinview.load_reviews(devinview.reviews_path(log_path)),
+            switch_html=switch_html)
+        _write(handler, 200, "text/html; charset=utf-8",
+               render.page("WebPanel: devin", "Devin", body), write_content)
 
     def _route_audit(self, handler, params: dict, write_content: bool) -> None:
         # Read-only tail of the panel's own write-action log

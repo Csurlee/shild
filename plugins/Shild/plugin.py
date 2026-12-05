@@ -39,6 +39,7 @@ explicitly, see doKick/doMode below).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import itertools
 import threading
@@ -905,9 +906,12 @@ class Shild(callbacks.Plugin):
 
     def _maybe_ask_devin(self, irc, network, channel, nick, ident, host,
                           classifier_result, fused, evidence) -> None:
-        """Queues a Devin second opinion. Advice only: nothing here feeds
-        fusion, enforcement or silencing -- see shildml/devin.py."""
-        if not self.registryValue("devin.enabled") or not devin.worth_asking(evidence):
+        """Queues a Devin second opinion. It reaches enforcement only through
+        the owner's armed switch plus devin.ban_rule() -- see
+        shildml/devin.py."""
+        rule = devin.ban_rule(evidence, classifier_result)
+        if not self.registryValue("devin.enabled") or not (
+                rule or devin.worth_asking(evidence)):
             return
         if self._spamguard_banned(irc, network, channel, host):
             return  # already dealt with; a second opinion would only confuse
@@ -918,11 +922,18 @@ class Shild(callbacks.Plugin):
         classifier = None
         if classifier_result is not None:
             classifier = {"action": classifier_result.action,
-                          "confidence": round(classifier_result.confidence, 3)}
-        prompt = devin.build_join_prompt(
+                          "confidence": round(classifier_result.confidence, 3),
+                          "scores": {name: round(p, 3) for name, p in zip(
+                              fusion.VALID_ACTIONS, classifier_result.probs)}}
+        sent = devin.join_data(
             nick=nick, ident=ident, host=host, network=network, channel=channel,
             evidence_summary=evidence.summary(), classifier=classifier,
+            host_checks=evidence.to_dict(), rule_met=rule,
         )
+        examples = devin.owner_examples(self.registryValue("devin.logPath"))
+        if examples:
+            sent["owner_examples"] = examples
+        prompt = devin.build_join_prompt(sent)
         options = {"workdir": self.registryValue("devin.workDir"),
                    "model": self.registryValue("devin.model"),
                    "timeout": self.registryValue("devin.timeout")}
@@ -934,8 +945,24 @@ class Shild(callbacks.Plugin):
         def on_advice(advice):
             if isinstance(advice, BaseException):
                 advice = devin.Advice(False, error=type(advice).__name__)
+            banned = False
+            # Every check is made now, not when Devin was asked: the switch,
+            # the ignore list and SpamGuard can all have changed meanwhile.
+            if (advice.ok and advice.action == "ban" and rule
+                    and fused.action != "ban"
+                    and self.registryValue("devin.banEnabled")
+                    and not self._is_ignored(host)
+                    and not self._spamguard_banned(irc, network, channel, host)):
+                banned = bool(self._maybe_enforce(
+                    irc, network, channel, nick, ident, host,
+                    dataclasses.replace(
+                        fused, action="ban", confidence=advice.confidence,
+                        source="devin", reason=f"devin: {advice.reason}",
+                        degraded=False, degraded_reason=""),
+                    evidence))
             try:
                 self._devin_log.write({
+                    "sent": sent, "banned": banned,
                     "ts": time.time(), "network": network, "channel": channel,
                     "nick": nick, "ident": ident, "host": host,
                     "classifier": classifier, "bot_action": fused.action,
@@ -1148,6 +1175,7 @@ class Shild(callbacks.Plugin):
             self._stats["enforced"] += 1
         self._relay(irc, f"[shild] banned {nick}!{ident}@{host} in {network}/{channel} "
                          f"[ID: {ban_id}] -- if wrong: shildreview {ban_id} wrong")
+        return True
 
     def _maybe_silence(self, irc, network, channel, nick, ident, host, fused, evidence) -> None:
         """2026-09-04: turns a `warn` verdict into a real but LESSER

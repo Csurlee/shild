@@ -6,7 +6,7 @@
 # tool denied, to judge which hosts deserve a human's look.
 set -uo pipefail
 
-SHILD_PY=/home/Csurlee/shild
+SHILD_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$SHILD_PY/runtime/daily_checkin.log"
 OUT_DIR="$SHILD_PY/runtime/daily_analysis"
 DATE_TAG=$(date -u +'%Y-%m-%d')

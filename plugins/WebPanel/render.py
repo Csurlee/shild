@@ -33,6 +33,8 @@ import urllib.parse
 from typing import Iterable, Tuple
 
 from . import gateview
+from . import devinview
+from . import history
 
 from . import audit_view
 
@@ -53,13 +55,14 @@ _PAGE = """<!DOCTYPE html>
 <header class="top"><div class="bar"><span class="brand">shild-py</span>
 <nav class="nav">
 <a href="/panel/">overview</a>
-<a href="/panel/logs">logs</a>
 <a href="/panel/live">live</a>
+<a href="/panel/history">history</a>
+<a href="/panel/devin">devin</a>
+<a href="/panel/report">report</a>
 <a href="/panel/stats">stats</a>
 <a href="/panel/gate">gate</a>
-<a href="/panel/history">history</a>
+<a href="/panel/logs">logs</a>
 <a href="/panel/audit">audit</a>
-<a href="/panel/report">report</a>
 <a href="/panel/commands">commands</a>
 <a href="/panel/controls">controls</a>
 <a href="/panel/settings">settings</a>
@@ -144,13 +147,14 @@ a:hover { text-decoration: underline; }
 }
 .bar {
     max-width: 1100px; margin: 0 auto; padding: 0.6em 1em;
-    display: flex; align-items: center; gap: 1em;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.4em 1em;
 }
 .brand { font-weight: 700; letter-spacing: 0.02em; white-space: nowrap; }
 .brand::before { content: "\25C6 "; color: var(--accent); }
-.nav { display: flex; gap: 0.25em; overflow-x: auto; margin: 0; padding: 0; }
+/* the menu gets its own row under the brand and Log out, and wraps */
+.nav { display: flex; flex-wrap: wrap; flex: 1 0 100%; order: 3; gap: 0.25em; margin: 0; padding: 0; }
 .nav a {
-    color: var(--muted); padding: 0.3em 0.8em; border-radius: 999px;
+    color: var(--muted); padding: 0.3em 0.55em; border-radius: 999px;
     white-space: nowrap; font-size: 0.93em;
 }
 .nav a:hover { background: var(--surface-2); color: var(--text); text-decoration: none; }
@@ -220,6 +224,11 @@ td form.inline-form { white-space: nowrap; margin: 0; }
 tr.history-would > td { color: var(--muted); }
 .history-filters { display: flex; flex-wrap: wrap; gap: 0.6em; align-items: center; margin: 0.8em 0; }
 .history-filters label { color: var(--muted); font-size: 0.9em; }
+.history-filters input[type=number] { width: 6em; }
+table.history-table td, table.history-table th { padding: 0.45em 0.4em; }
+table.history-table > tbody > tr > th:first-child { width: 1%; }
+td form.allow-form { white-space: normal; min-width: 8em; }
+.allow-form button { margin: 0.1em 0; padding: 0.15em 0.5em; font-size: 0.85em; }
 table.heatmap { width: auto; table-layout: fixed; background: none; border: 0; }
 table.heatmap th, table.heatmap td {
     padding: 0.15em 0.4em; text-align: center; border: 1px solid var(--bg);
@@ -277,6 +286,11 @@ h1 { display: inline-block; }
 .nav a:nth-child(7n+7) { --hue: var(--c7); }
 .nav a:hover {
     color: var(--text); background: color-mix(in srgb, var(--hue) 18%, transparent);
+}
+.nav a[aria-current="page"] {
+    color: var(--text); font-weight: 700;
+    background: color-mix(in srgb, var(--hue) 34%, transparent);
+    box-shadow: inset 0 0 0 1px var(--hue);
 }
 h2:nth-of-type(7n+1),
 h2:nth-of-type(7n+1) + table, h2:nth-of-type(7n+1) + ul { --h: var(--c1); }
@@ -354,7 +368,7 @@ table.settings { overflow: visible; }
     .helpmark .tip { position: fixed; left: 1em; right: 1em; top: auto; bottom: 1em; width: auto; max-width: none; }
 }
 @media (max-width: 700px) {
-    .bar { flex-direction: column; align-items: stretch; gap: 0.3em; }
+    .top { position: static; }
     main { padding: 1em 0.75em 2em; }
     table { display: block; overflow-x: auto; }
     table > tbody > tr > th:first-child { width: auto; }
@@ -368,9 +382,6 @@ main.login { max-width: 24em; }
 main.login form { display: flex; flex-direction: column; gap: 0.9em; }
 main.login label { display: flex; flex-direction: column; gap: 0.3em; color: var(--muted); }
 main.login input:focus { outline: 2px solid var(--accent); border-color: transparent; }
-@media (max-width: 700px) {
-    form.logout { margin: 0; align-self: flex-end; }
-}
 """
 
 
@@ -390,6 +401,19 @@ def page(title: str, heading: str, body_html: str, refresh_secs: int | None = No
     return _PAGE.format(
         title=escape(title), heading=escape(heading), body=body_html, refresh=refresh,
     ).encode("utf-8")
+
+
+def mark_active(body: bytes, path: str) -> bytes:
+    """Marks the top menu's link for `path` (relative to /panel). Only the
+    first match is changed, and the menu comes before the page body."""
+    section = path.partition("?")[0].strip("/").split("/", 1)[0]
+    if section == "log":
+        section = "logs"
+    link = f'<a href="/panel/{section}">'.encode("utf-8")
+    head, found, rest = body.partition(b"</nav>")
+    if not found:
+        return body
+    return head.replace(link, link[:-1] + b' aria-current="page">', 1) + found + rest
 
 
 def simple_message(message: str) -> str:
@@ -1462,7 +1486,11 @@ def _history_select(name: str, choices, current: str) -> str:
     return f'<select name="{escape(name)}">{"".join(options)}</select>'
 
 
-def _undo_cell(r, token: str) -> str:
+def _back_field(back: str) -> str:
+    return f'<input type="hidden" name="back" value="{escape(back)}">' if back else ""
+
+
+def _undo_cell(r, token: str, back: str = "") -> str:
     """An Undo button for a real native ban, empty for anything else (quiets,
     X-routed bans and rows without a host cannot be lifted this way)."""
     undoable = (bool(token) and r.is_action and r.via != "x" and bool(r.host)
@@ -1474,12 +1502,12 @@ def _undo_cell(r, token: str) -> str:
         f'<input type="hidden" name="network" value="{escape(r.network)}">'
         f'<input type="hidden" name="channel" value="{escape(r.channel)}">'
         f'<input type="hidden" name="host" value="{escape(r.host)}">'
-        f"{csrf_field(token)}"
+        f"{csrf_field(token)}{_back_field(back)}"
         '<button type="submit">Undo</button></form></td>'
     )
 
 
-def _review_cell(r, token: str, review) -> str:
+def _review_cell(r, token: str, review, back: str = "") -> str:
     """Right/Wrong buttons for a Shild enforcement ban (r.ban_id set --
     SpamGuard rows and Shild warn-tier silences have none, and get
     nothing). A ban that already has a verdict shows it instead of the
@@ -1499,17 +1527,41 @@ def _review_cell(r, token: str, review) -> str:
         '<td><form class="inline-form" method="post" '
         'action="/panel/controls/history/review">'
         f'<input type="hidden" name="ban_id" value="{r.ban_id}">'
-        f"{csrf_field(token)}"
+        f"{csrf_field(token)}{_back_field(back)}"
         '<button type="submit" name="verdict" value="right">Right</button> '
         '<button type="submit" name="verdict" value="wrong">Wrong</button>'
         "</form></td>"
     )
 
 
+_ALLOW_MARK_TEXT = {"allow": "marked correct", "warn": "marked: should warn",
+                    "ban": "marked: should ban"}
+
+
+def _allow_review_cell(r, token: str, marks: dict, back: str = "") -> str:
+    """Was letting this one in right? The mark can be changed later."""
+    key = history.row_key(r.network, r.channel, r.host, r.ts)
+    mark = _ALLOW_MARK_TEXT.get(marks.get(key), "")
+    said = f"<strong>{mark}</strong> " if mark else ""
+    if not token:
+        return f"<td>{said}</td>"
+    return (
+        f'<td>{said}<form class="inline-form allow-form" method="post" '
+        'action="/panel/controls/history/allowreview">'
+        f'<input type="hidden" name="key" value="{escape(key)}">'
+        f"{csrf_field(token)}{_back_field(back)}"
+        '<button type="submit" name="verdict" value="allow">Right</button> '
+        '<button type="submit" name="verdict" value="warn">Should warn</button> '
+        '<button type="submit" name="verdict" value="ban">Should ban</button>'
+        "</form></td>"
+    )
+
+
 def history_page(rows, matched_count: int, max_rows: int, filters: dict,
                  options: dict, undo_token: str = "", review_token: str = "",
-                 reviews: "dict | None" = None) -> str:
-    """rows: the CAPPED, already-filtered, newest-first list of
+                 reviews: "dict | None" = None,
+                 allow_marks: "dict | None" = None) -> str:
+    """rows: the CAPPED, already-filtered, ID-sorted list of
     history.Row objects to display. matched_count: how many rows passed
     the filters BEFORE the cap -- the two differ exactly when the page
     hit historyMaxRows. filters: the current query values (strings, ""
@@ -1519,8 +1571,13 @@ def history_page(rows, matched_count: int, max_rows: int, filters: dict,
     offered, which is honest (there's nothing to filter to)."""
     current = {k: str(filters.get(k) or "") for k in
                ("network", "channel", "plugin", "outcome")}
+    id_current = str(filters.get("id") or "")
     days_current = str(filters.get("days") or "")
     include = bool(filters.get("include"))
+    # Carried by the Undo and Right/Wrong forms so they return to this view.
+    back = urllib.parse.urlencode(
+        [(k, v) for k, v in [("id", id_current)] + list(current.items())
+         + [("days", days_current), ("include", "1" if include else "")] if v])
 
     days_options = "".join(
         f'<option value="{v}"{" selected" if v == days_current else ""}>'
@@ -1529,6 +1586,8 @@ def history_page(rows, matched_count: int, max_rows: int, filters: dict,
     )
     form = (
         '<form class="history-filters" method="get" action="/panel/history">'
+        'ID <input type="number" name="id" min="1" '
+        f'value="{escape(id_current)}"> '
         f'network {_history_select("network", options.get("network", ()), current["network"])} '
         f'channel {_history_select("channel", options.get("channel", ()), current["channel"])} '
         f'plugin {_history_select("plugin", options.get("plugin", ()), current["plugin"])} '
@@ -1550,13 +1609,14 @@ def history_page(rows, matched_count: int, max_rows: int, filters: dict,
     parts = [form]
     if len(rows) < matched_count:
         parts.append(
-            f"<p>{matched_count} row(s) matched -- showing the newest "
+            f"<p>{matched_count} row(s) matched -- showing the first "
             f"{len(rows)} (page cap {max_rows}).</p>"
         )
     else:
         parts.append(f"<p>{matched_count} row(s) matched.</p>")
 
     reviews = reviews or {}
+    allow_marks = allow_marks or {}
     body_rows = []
     for r in rows:
         when = (
@@ -1566,15 +1626,19 @@ def history_page(rows, matched_count: int, max_rows: int, filters: dict,
         via = " (via X)" if r.via == "x" else ""
         cls = "" if r.is_action else ' class="history-would"'
         body_rows.append(
-            f"<tr{cls}><td>{escape(when)}</td><td>{escape(r.network)}</td>"
+            f"<tr{cls}><td>{'' if r.ban_id is None else int(r.ban_id)}</td>"
+            f"<td>{escape(when)}</td><td>{escape(r.network)}</td>"
             f"<td>{escape(r.channel)}</td><td>{escape(r.nick)}</td>"
             f"<td>{escape(r.host)}</td><td>{escape(r.plugin)}</td>"
             f"<td>{escape(r.action + via)}</td><td>{escape(r.detail)}</td>"
-            f"<td>{escape(r.outcome)}</td>{_undo_cell(r, undo_token)}"
-            f"{_review_cell(r, review_token, reviews.get(r.ban_id))}</tr>"
+            f"<td>{escape(r.outcome)}</td>{_undo_cell(r, undo_token, back)}"
+            + (_allow_review_cell(r, review_token, allow_marks, back)
+               if history.is_allow_row(r) else
+               _review_cell(r, review_token, reviews.get(r.ban_id), back))
+            + "</tr>"
         )
     parts.append(
-        "<table><tr><th>time</th><th>network</th><th>channel</th>"
+        "<table class=\"history-table\"><tr><th>ID</th><th>time</th><th>network</th><th>channel</th>"
         "<th>nick</th><th>host</th><th>plugin</th><th>action</th>"
         "<th>detail</th><th>outcome</th><th></th><th>review</th></tr>"
         + "".join(body_rows) + "</table>"
@@ -1585,6 +1649,121 @@ def history_page(rows, matched_count: int, max_rows: int, filters: dict,
         "non-actions\" is ticked.</p>"
     )
     return "".join(parts)
+
+
+# --- Devin second opinions (/panel/devin) ------------------------------------
+
+
+def _devin_mark_text(record: dict, mark) -> str:
+    if mark not in ("allow", "warn", "ban"):
+        return ""
+    verdict = "Devin right" if mark == record.get("action") else "Devin wrong"
+    return f"{mark} ({verdict})"
+
+
+def _devin_mark_cell(record: dict, token: str, mark) -> str:
+    if not record.get("ok"):
+        return "<td></td>"
+    text = _devin_mark_text(record, mark)
+    shown = f"<strong>{escape(text)}</strong> " if text else ""
+    if not token:
+        return f"<td>{shown}</td>"
+    return (
+        f'<td>{shown}<form class="inline-form" method="post" '
+        'action="/panel/controls/devin/review">'
+        f'<input type="hidden" name="key" value="{escape(devinview.review_key(record))}">'
+        f"{csrf_field(token)}"
+        '<button type="submit" name="verdict" value="allow">Allow</button> '
+        '<button type="submit" name="verdict" value="warn">Warn</button> '
+        '<button type="submit" name="verdict" value="ban">Ban</button>'
+        "</form></td>"
+    )
+
+
+def devin_switch(switch, current: "bool | None", token: str) -> str:
+    """The arm/disarm button, same form as on the controls page but coming
+    back to the devin tab. Without a token only the state is shown."""
+    if current is None:
+        return "<p>Devin banning: Shild is not loaded.</p>"
+    if not token:
+        state = switch.true_state_label if current else switch.false_state_label
+        return f"<p>Devin banning: {escape(state)}</p>"
+    row = _switch_row(switch, current, True, token).replace(
+        "</form>", '<input type="hidden" name="back" value="devin"></form>')
+    return f"<table>{row}</table>"
+
+
+def devin_recent_section(rows: list, reviews: dict) -> str:
+    """The overview's short list of Devin's newest answers."""
+    head = '<h2>Devin, last 5</h2><p><a href="/panel/devin">all answers</a></p>'
+    if not rows:
+        return head + "<p>No answers logged yet.</p>"
+    body = []
+    for r in rows:
+        cells = (_devin_when(r), f"{r.get('network', '?')}/{r.get('channel', '?')}",
+                 r.get("nick") or "", _devin_said(r), _devin_did(r),
+                 _devin_mark_text(r, reviews.get(devinview.review_key(r))))
+        body.append("<tr>" + "".join(f"<td>{escape(str(c))}</td>" for c in cells)
+                    + "</tr>")
+    return (head + "<table><tr><th>time</th><th>channel</th><th>nick</th>"
+            "<th>Devin said</th><th>bot did</th><th>your mark</th></tr>"
+            + "".join(body) + "</table>")
+
+
+def _devin_when(r: dict) -> str:
+    ts = r.get("ts")
+    return (datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+            if isinstance(ts, (int, float)) else "?")
+
+
+def _devin_said(r: dict) -> str:
+    if not r.get("ok"):
+        return f"failed: {r.get('error') or '?'}"
+    confidence = r.get("confidence")
+    advice = str(r.get("action") or "?")
+    if isinstance(confidence, (int, float)):
+        advice += f" ({confidence:.0%})"
+    return advice
+
+
+def _devin_did(r: dict) -> str:
+    did = str(r.get("bot_action") or "")
+    return f"{did}, then banned by Devin" if r.get("banned") else did
+
+
+def devin_page(online: bool, reason: str, enabled: bool, rows: list,
+               token: str = "", reviews: "dict | None" = None,
+               switch_html: str = "") -> str:
+    """rows: devin_advice.jsonl records, newest first. Every value comes from
+    a log that holds strangers' nicks and a model's own words: escape all."""
+    state = "online" if online else f"offline: {reason}"
+    head = (f"<p><strong>Devin is {escape(state)}</strong>; "
+            f"second opinions: {'on' if enabled else 'off'}.</p>"
+            "<p>Devin bans only while armed, and only when the classifier says ban, "
+            "DroneBL lists the host, or an IP score is 50 or more.</p>" + switch_html)
+    if not rows:
+        return head + "<p>No answers logged yet.</p>"
+    reviews = reviews or {}
+    marked = [_devin_mark_text(r, reviews.get(devinview.review_key(r)))
+              for r in rows if r.get("ok")]
+    right = sum(1 for m in marked if m.endswith("(Devin right)"))
+    unmarked = marked.count("")
+    head += (f"<p>Your marks: Devin right {right}, wrong "
+             f"{len(marked) - right - unmarked}, not marked {unmarked}.</p>"
+             "<p>Press what the right call was. A mark changes no ban; Devin sees "
+             "your newest six as examples.</p>")
+    body = []
+    for r in rows:
+        cells = (_devin_when(r), f"{r.get('network', '?')}/{r.get('channel', '?')}",
+                 r.get("nick") or "", r.get("host") or "", _devin_said(r),
+                 _devin_did(r), r.get("reason") or "")
+        body.append("<tr>" + "".join(f"<td>{escape(str(c))}</td>" for c in cells)
+                    + _devin_mark_cell(r, token, reviews.get(devinview.review_key(r)))
+                    + "</tr>")
+    return (head + "<table><tr><th>time</th><th>channel</th><th>nick</th>"
+            "<th>host</th><th>Devin said</th><th>bot did</th><th>reason</th>"
+            "<th>right call?</th></tr>"
+            + "".join(body) + "</table>")
 
 
 # --- Panel audit log (/panel/audit) ----------------------------------------

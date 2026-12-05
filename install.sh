@@ -301,7 +301,7 @@ Manual steps this script cannot do for you:
   - Register the bot's nick with each network's services (NickServ/X) and
     grant it channel op -- see docs/INSTALL.md's "Getting the bot opped".
   - Add any API keys you skipped in the wizard to runtime/secrets.json
-    later -- see runtime/secrets.json.example for what each one unlocks.
+    later -- see contrib/secrets.json.example for what each one unlocks.
 
 No classifier model is bundled. Shild's DNSBL/reputation evidence gate
 and SpamGuard both work fully without one; train your own once you have
