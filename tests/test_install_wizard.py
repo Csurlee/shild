@@ -225,3 +225,22 @@ def test_new_features_default_to_off():
         asked = [e for e in install_catalog.CATALOG[entries]
                  if e.path == path and isinstance(e, install_catalog.Ask)]
         assert asked and asked[0].default is False and asked[0].tier == "plugin"
+
+
+def _probation_answers(*channel_answer: str) -> list[str]:
+    answers = _minimal_answers()
+    at = answers.index("n", 23)  # "enable SpamGuard?"
+    return answers[:at] + ["y", "n", "y", "y", *channel_answer] + answers[at + 1:]
+
+
+def test_probation_without_spamguard_channels_asks_for_them():
+    # SpamGuard yes, watch libera no, killSwitch keep, probation yes, channels
+    spec, _ = run_wizard(ScriptedPrompter(_probation_answers("#test")))
+    assert spec["plugins"]["SpamGuard"]["channels"] == {"libera": ["#test"]}
+    assert spec["plugins"]["SpamGuard"]["probation"]["enabled"] is True
+
+
+def test_probation_stays_off_when_no_channel_is_picked():
+    spec, _ = run_wizard(ScriptedPrompter(_probation_answers("none")))
+    assert spec["plugins"]["SpamGuard"]["channels"] == {}
+    assert spec["plugins"]["SpamGuard"]["probation"]["enabled"] is False

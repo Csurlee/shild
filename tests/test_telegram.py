@@ -219,7 +219,7 @@ def test_api_error_never_leaks_token_or_url():
     assert "api.telegram.org" not in str(ei.value)
 
 
-def test_send_failure_is_sanitized_and_drops_pending():
+def test_send_failure_is_sanitized_and_keeps_the_alert():
     api = FakeAPI(fail={"sendMessage": TelegramError("HTTP 401")})
     a = _alerter()
     a._api = api
@@ -233,7 +233,7 @@ def test_send_failure_is_sanitized_and_drops_pending():
         await a._send_loop(None)
 
     asyncio.run(drive())
-    assert "1-1" not in a._pending
+    assert "1-1" in a._pending  # /pending can send it again
 
 
 def test_poll_loop_survives_api_errors():
@@ -398,3 +398,37 @@ def test_alert_from_before_a_restart_expires():
     alerter = _pressable(lambda *a: None, sent)
     alerter._dispatch_update(_press("0-7"))
     assert "Nothing saved" in _edits(sent)[0]["text"]
+
+
+def test_unanswered_alerts_survive_a_restart(tmp_path):
+    path = str(tmp_path / "pending.json")
+    first = _alerter(store_path=path)
+    first._api = FakeAPI()
+    first.start()
+    try:
+        assert first.alert({"nick": "n1"}, "alert one")
+        assert first.alert({"nick": "n2"}, "alert two")
+    finally:
+        first.stop()
+    assert "TESTTOKEN" not in open(path).read()
+
+    seen, sent = [], []
+    second = _alerter(store_path=path, on_review=lambda *x: seen.append(x))
+    second._send_later = lambda method, payload: sent.append((method, payload))
+    one, two = list(second._pending)
+    second._dispatch_update(_update("424242", f"s:a:{one}"))
+    assert seen[0][0] == {"nick": "n1"}
+
+    third = _alerter(store_path=path)
+    assert list(third._pending) == [two]
+    sent.clear()
+    third._send_later = lambda method, payload: sent.append((method, payload))
+    third._send_pending()
+    assert [p["text"] for _, p in sent] == ["1 unanswered.", "alert two"]
+    assert sent[1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == f"s:a:{two}"
+
+
+def test_a_broken_pending_file_does_not_stop_the_alerter(tmp_path):
+    path = tmp_path / "pending.json"
+    path.write_text("{not json")
+    assert _alerter(store_path=str(path))._pending == {}

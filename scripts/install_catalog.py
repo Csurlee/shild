@@ -121,6 +121,7 @@ CATALOG: dict[str, list] = {
         Skip("devin.workDir", "derived: runtime/devin_advisor"),
         Skip("devin.logPath", "derived: data/devin_advice.jsonl"),
         Skip("telegram.maxPerHour", "internal tuning"),
+        Skip("telegram.pendingPath", "derived path: data/telegram_pending.json"),
         Skip("classifier.modelPath", "derived: models/shild_v2.npz under the repo root"),
         Skip("classifier.reloadCheckSecs", "internal tuning"),
         Skip("secretsPath", "derived: always runtime/secrets.json, never asked"),

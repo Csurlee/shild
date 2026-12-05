@@ -332,6 +332,7 @@ class Shild(callbacks.Plugin):
                 on_review=self._telegram_review,
                 on_command=self._telegram_command,
                 max_per_hour=self.registryValue("telegram.maxPerHour"),
+                store_path=self.registryValue("telegram.pendingPath"),
             )
             if self.registryValue("telegram.enabled"):
                 # /status must not read irc.state from the Telegram thread,

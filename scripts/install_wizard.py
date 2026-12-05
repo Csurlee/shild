@@ -289,6 +289,10 @@ def run_wizard(p: Prompter, existing_spec: Optional[dict] = None, existing_secre
         if entry.get("telegram", {}).get("enabled"):
             entry["telegram"]["enabled"] = _ask_telegram(p, secrets)
 
+        if (entry.get("probation", {}).get("enabled")
+                and not any(entry.get("channels", {}).values())):
+            _ask_probation_channels(p, entry, networks, plugins)
+
         plugins[plugin_name] = entry
 
     if p.ask_bool("\nConfigure advanced settings?", False):
@@ -336,6 +340,25 @@ def _ask_telegram(p: Prompter, secrets: dict) -> bool:
         return True
     p.say("  Telegram alerts stay off: a token and a numeric private chat id are both needed.")
     return False
+
+
+def _ask_probation_channels(p: Prompter, entry: dict, networks: list,
+                            plugins: dict) -> None:
+    """Probation only sees channels SpamGuard watches."""
+    p.say("  Probation needs SpamGuard to watch channels; it watches none yet.")
+    shild = plugins.get("Shild", {}).get("channels", {})
+    channels: dict = {}
+    for n in networks:
+        picked = p.ask_channels(
+            f"  SpamGuard channels on {n['name']} for probation ('none' to skip)",
+            shild.get(n["name"], n["channels"]))
+        picked = [c for c in picked if c.startswith(("#", "&"))]
+        if picked:
+            channels[n["name"]] = picked
+    entry["channels"] = channels
+    if not channels:
+        entry["probation"]["enabled"] = False
+        p.say("  No channels, so probation stays off.")
 
 
 def _set_dotted(d: dict, path: str, value: object) -> None:

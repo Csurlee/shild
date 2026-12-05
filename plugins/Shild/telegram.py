@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
+import os
 import threading
 import time
 from typing import Callable, Optional
@@ -31,6 +33,11 @@ import aiohttp
 from supybot import log, world
 
 API_BASE = "https://api.telegram.org"
+
+# Unanswered alerts are kept this long, and at most this many.
+PENDING_MAX_AGE = 7 * 24 * 3600
+PENDING_MAX = 200
+PENDING_RESEND = 5
 
 # callback_data is "s:<a|b>:<alert_id>" -- "a" = Right (allow),
 # "b" = Wrong (ban). Kept far under Telegram's 64-byte limit.
@@ -62,7 +69,8 @@ class TelegramAlerter:
     def __init__(self, *, token: str, chat_id, on_review: OnReview,
                  max_per_hour: int = 20, api_base: str = API_BASE,
                  http_timeout: float = 10.0, poll_timeout: int = 25,
-                 on_command: Optional[OnCommand] = None):
+                 on_command: Optional[OnCommand] = None,
+                 store_path: Optional[str] = None):
         self.token = token
         self.chat_id = str(chat_id)
         self.on_review = on_review
@@ -76,7 +84,11 @@ class TelegramAlerter:
         self._ids = itertools.count(1)
         self._answered: set = set()  # alert ids already saved
         self._pending: dict[str, dict] = {}
+        # alert id -> (sent at, message text), for /pending and the file
+        self._texts: dict[str, tuple] = {}
         self._pending_lock = threading.Lock()
+        self.store_path = store_path
+        self._load()
         self._sent_ts: list[float] = []
         self._rate_lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -85,6 +97,73 @@ class TelegramAlerter:
         self._thread: Optional[threading.Thread] = None
         self._ready = threading.Event()
         self._stopping = threading.Event()
+
+    # ---- unanswered alerts on disk (ISC-53) ----
+
+    def _load(self) -> None:
+        if not self.store_path:
+            return
+        try:
+            with open(self.store_path, encoding="utf-8") as handle:
+                saved = json.load(handle)
+            now = time.time()
+            for alert_id, item in saved.items():
+                if now - float(item["ts"]) < PENDING_MAX_AGE:
+                    self._pending[alert_id] = item["review"]
+                    self._texts[alert_id] = (float(item["ts"]), str(item["text"]))
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # noqa: BLE001 -- a bad file must not stop the bot
+            log.warning("Shild telegram: pending alerts not loaded: %s",
+                        type(e).__name__)
+
+    def _save(self) -> None:
+        """Call with _pending_lock held."""
+        for alert_id in list(self._texts):
+            if alert_id not in self._pending:
+                del self._texts[alert_id]
+        for alert_id in list(self._texts)[:-PENDING_MAX]:
+            del self._texts[alert_id]
+            self._pending.pop(alert_id, None)
+        if not self.store_path:
+            return
+        try:
+            tmp = f"{self.store_path}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({i: {"ts": ts, "text": text, "review": self._pending[i]}
+                           for i, (ts, text) in self._texts.items()}, handle)
+            os.replace(tmp, self.store_path)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Shild telegram: pending alerts not saved: %s",
+                        type(e).__name__)
+
+    def _drop(self, alert_id: str) -> None:
+        with self._pending_lock:
+            self._pending.pop(alert_id, None)
+            self._save()
+
+    def _send_pending(self) -> None:
+        with self._pending_lock:
+            waiting = [(i, text) for i, (_ts, text) in self._texts.items()
+                       if i in self._pending]
+        shown = waiting[-PENDING_RESEND:]
+        note = (f"{len(waiting)} unanswered." if waiting else "Nothing is waiting.")
+        if len(waiting) > len(shown):
+            note += f" Sending the newest {len(shown)}."
+        self._send_later("sendMessage", {"chat_id": self.chat_id, "text": note})
+        for alert_id, text in shown:
+            self._send_later("sendMessage", self._alert_payload(alert_id, text))
+
+    def _alert_payload(self, alert_id: str, text: str) -> dict:
+        return {
+            "chat_id": self.chat_id,
+            "text": text,
+            "reply_markup": {"inline_keyboard": [[
+                {"text": "Right", "callback_data": f"s:a:{alert_id}"},
+                {"text": "Wrong", "callback_data": f"s:b:{alert_id}"},
+            ]]},
+        }
 
     @property
     def running(self) -> bool:
@@ -132,13 +211,14 @@ class TelegramAlerter:
         alert_id = f"{int(now)}-{next(self._ids)}"
         with self._pending_lock:
             self._pending[alert_id] = review
+            self._texts[alert_id] = (now, text)
+            self._save()
         try:
             self._loop.call_soon_threadsafe(
                 self._out_q.put_nowait,
                 {"alert_id": alert_id, "text": text})
         except RuntimeError:
-            with self._pending_lock:
-                self._pending.pop(alert_id, None)
+            self._drop(alert_id)
             return False
         return True
 
@@ -180,18 +260,11 @@ class TelegramAlerter:
                 # the type name.
                 detail = str(e) if isinstance(e, TelegramError) else type(e).__name__
                 log.warning("Shild telegram: alert send failed: %s", detail)
-                with self._pending_lock:
-                    self._pending.pop(item["alert_id"], None)
+                # Kept: /pending sends it again.
 
     async def _send(self, session, item: dict) -> None:
-        await self._api(session, "sendMessage", {
-            "chat_id": self.chat_id,
-            "text": item["text"],
-            "reply_markup": {"inline_keyboard": [[
-                {"text": "Right", "callback_data": f"s:a:{item['alert_id']}"},
-                {"text": "Wrong", "callback_data": f"s:b:{item['alert_id']}"},
-            ]]},
-        })
+        await self._api(session, "sendMessage",
+                        self._alert_payload(item["alert_id"], item["text"]))
 
     async def _poll_loop(self, session) -> None:
         offset = None
@@ -265,7 +338,7 @@ class TelegramAlerter:
         message = cb.get("message") or {}
         if review is None:
             self._answer(cb.get("id"), "Expired: nothing saved.")
-            self._close(message, "⚪ Expired (the bot restarted). Nothing saved.")
+            self._close(message, "⚪ Already answered or too old. Nothing saved.")
             return
         try:
             self.on_review(review, verdict, reviewer)
@@ -277,6 +350,7 @@ class TelegramAlerter:
             return
         with self._pending_lock:
             self._answered.add(alert_id)
+            self._save()
         self._answer(cb.get("id"), f"Saved: {verdict}.")
         pressed = ("Right → saved as 🟢 ALLOW" if verdict == "allow"
                    else "Wrong → saved as 🔴 BAN")
@@ -303,6 +377,9 @@ class TelegramAlerter:
         if not words or not words[0].startswith("/"):
             return
         command = words[0].split("@", 1)[0].lower()
+        if command == "/pending":
+            self._send_pending()
+            return
         try:
             reply = self.on_command(command, words[1] if len(words) > 1 else "")
         except Exception:  # noqa: BLE001 -- a failed lookup must not break polling

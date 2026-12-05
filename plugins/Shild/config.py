@@ -974,3 +974,8 @@ conf.registerGlobalValue(
         """Most Telegram alerts sent in any rolling hour -- a raid of
         doubtful joins must never turn into a Telegram flood.""")),
 )
+conf.registerGlobalValue(
+    Shild.telegram, "pendingPath",
+    registry.String("data/telegram_pending.json", _(
+        """Where unanswered Telegram alerts are kept across restarts.""")),
+)

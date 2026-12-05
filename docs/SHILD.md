@@ -612,6 +612,9 @@ Alerts and `/check` also show what the IP checks found, and for a warn or ban
 verdict an estimate of which part (nick, ident, host or behaviour) pushed the
 classifier there.
 
+Unanswered alerts are kept for 7 days, across restarts; `/pending` sends the
+newest five again.
+
 Read-only commands in that chat: `/status` (channels and whether banning is
 armed), `/last` (the newest join decisions) and `/check <nick>`. They change
 nothing and send nothing on IRC. Trusted cloaks, services accounts and

@@ -21,7 +21,8 @@ def mark(action) -> str:
 HELP = ("Commands (read-only):\n"
         "/status - bot, channels, banning\n"
         "/last - the newest join decisions\n"
-        "/check <nick> - that nick's newest join")
+        "/check <nick> - that nick's newest join\n"
+        "/pending - send unanswered alerts again")
 
 
 def joins_newest_first(path: str, max_bytes: int = 8 * 1024 * 1024):

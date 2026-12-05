@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.18
+
+- Telegram: unanswered alerts are kept for 7 days across restarts, and `/pending` sends them again.
+- Installer: when probation is on and SpamGuard watches no channel, the wizard now asks for the channels.
+
 ## 1.17
 
 - New: Telegram alerts for doubtful joins with Right/Wrong buttons, coloured decisions, reasons, and read-only /status, /last and /check (off by default).
