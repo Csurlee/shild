@@ -61,6 +61,8 @@ def _minimal_answers(**overrides) -> list[str]:
         "y",           # proxyscan.enabled
         "y",           # geoip.enabled
         "y",           # blocklist.enabled
+        "n",           # protection.listedHostBan
+        "n",           # telegram.enabled
         "n",           # enable SpamGuard?
         "n",           # enable WebPanel?
         "n",           # enable GitHubWatch?
@@ -194,3 +196,32 @@ def test_all_plugin_tier_catalog_questions_are_reachable():
     ]
     for q in plugin_tier_questions:
         assert any(q in asked for asked in p._asked), f"never asked: {q}"
+
+
+def _telegram_answers(token: str, chat: str) -> list[str]:
+    answers = _minimal_answers()
+    at = 22  # the telegram.enabled answer in _minimal_answers
+    return answers[:at] + ["y", token, chat] + answers[at + 1:]
+
+
+def test_telegram_needs_a_token_and_a_numeric_chat_id():
+    spec, secrets = run_wizard(ScriptedPrompter(_telegram_answers("123:abc", "42")))
+    assert spec["plugins"]["Shild"]["telegram"]["enabled"] is True
+    assert secrets["telegram_bot_token"] == "123:abc" and secrets["telegram_chat_id"] == "42"
+    assert "123:abc" not in str(spec)
+
+    for token, chat in (("", "42"), ("123:abc", "-100"), ("123:abc", "")):
+        spec, secrets = run_wizard(ScriptedPrompter(_telegram_answers(token, chat)))
+        assert spec["plugins"]["Shild"]["telegram"]["enabled"] is False
+
+
+def test_new_features_default_to_off():
+    answers = _minimal_answers()
+    spec, secrets = run_wizard(ScriptedPrompter(answers))
+    assert spec["plugins"]["Shild"]["telegram"]["enabled"] is False
+    assert spec["plugins"]["Shild"]["protection"]["listedHostBan"] is False
+    for entries, path in (("Shild", "telegram.enabled"), ("Shild", "protection.listedHostBan"),
+                          ("SpamGuard", "probation.enabled")):
+        asked = [e for e in install_catalog.CATALOG[entries]
+                 if e.path == path and isinstance(e, install_catalog.Ask)]
+        assert asked and asked[0].default is False and asked[0].tier == "plugin"

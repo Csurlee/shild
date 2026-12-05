@@ -128,6 +128,9 @@ Press Enter to take the shown default.
 | Reputation lookups | yes for the services you have keys for |
 | Proxy port scanning | it connects to joining users' addresses; check your network and host allow that |
 | GeoIP and blocklists | yes |
+| Ban joins from listed hosts? | no at first (the default); it bans real users once the kill switch is off |
+| Telegram alerts? | optional; asks for the bot token and your private chat id (section 18) |
+| Watch doubtful newcomers? (with SpamGuard) | optional; reports only |
 | Panel address and port | `127.0.0.1` and `8080`, or your server's home network address |
 | Panel user and password | needed to log in; the password is stored as a hash |
 | Allow the panel to change things? | yes if you want its buttons |
@@ -325,6 +328,8 @@ Review what it did:
 ```
 shildreview <ban id> right
 shildreview <ban id> wrong        # lifts a pending ban and ignores the host
+shildmiss <nick>                  # the bot should have banned this join
+shildmiss <nick> ban              # the same, and ban them now
 ```
 
 ## 15. Start at boot and daily jobs
@@ -386,7 +391,45 @@ Limits: `devin.maxPerHour`, `devin.maxPerDay`. Answers appear on the panel's dev
 
 By default Devin only advises. `devin.banEnabled` (the "Devin banning" button on the panel) lets its answer ban, and only when the classifier says ban, DroneBL lists the host, or a reputation score is 50 or more. The kill switch, watch-only list and op check still apply.
 
-## 18. Update, backup, remove
+## 18. Telegram alerts and probation (optional)
+
+### Telegram alerts
+
+A message to your phone for each doubtful join the bot let in, with **Right** and **Wrong** buttons. Off by default. A press only records your mark; it never bans anyone.
+
+1. In Telegram, ask `@BotFather` for a new bot (`/newbot`). Use it only for Shild.
+2. Send your new bot one message, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` in a private browser window. The number in `"chat":{"id":...` is your chat id. It must be your private chat; a group does not work.
+3. Add to `runtime/secrets.json` (mind the commas):
+
+```json
+"telegram_bot_token": "<token from BotFather>",
+"telegram_chat_id": "<your chat id>"
+```
+
+4. On IRC:
+
+```
+config plugins.Shild.telegram.enabled True
+reload Shild
+```
+
+- Decisions show as 🔴 BAN, 🟡 WARN or 🟢 ALLOW.
+- Each alert shows what the IP checks found and, for a warn or ban verdict, an estimate of which part (nick, ident, host, behaviour) pushed the classifier.
+- After a press the buttons go away and your answer is shown. Alerts sent before a restart or reload expire.
+- At most `plugins.Shild.telegram.maxPerHour` alerts an hour (default 20).
+- Commands in that chat, read-only: `/status`, `/last`, `/check <nick>`.
+- Nicks and hosts are sent to Telegram. Message text is not.
+
+### Probation for doubtful newcomers
+
+Watch only: it never kicks, bans or silences anyone. When Shild lets a doubtful joiner in, SpamGuard watches that user for a few minutes and reports a link, a channel advert, a mass highlight or fast repeats to the relay channel as "would act". Off by default.
+
+```
+config plugins.SpamGuard.probation.enabled True
+config plugins.SpamGuard.probation.minutes 10
+```
+
+## 19. Update, backup, remove
 
 Back up first. The archive holds passwords, so keep it private.
 
@@ -403,7 +446,7 @@ To move to another machine: install there (step 5, without running the wizard), 
 
 To remove: `scripts/botctl.sh stop`, delete the lines in `crontab -e` (and the systemd unit if used), then delete the folder.
 
-## 19. Problems
+## 20. Problems
 
 | Problem | Check |
 |---|---|

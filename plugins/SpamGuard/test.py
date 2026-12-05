@@ -60,6 +60,12 @@ class SpamGuardTestCase(ChannelPluginTestCase):
         # in this list. Off by default; each host-ban test flips it
         # explicitly.
         conf.supybot.plugins.SpamGuard.hostBanAutoRebanEnabled.setValue(False)
+        # probation.enabled/minutes (2026-12-05) are globals a test can
+        # flip directly -- same cross-test state-leak discipline as
+        # everything else in this list. Off by default; each probation
+        # test enables it explicitly.
+        conf.supybot.plugins.SpamGuard.probation.enabled.setValue(False)
+        conf.supybot.plugins.SpamGuard.probation.minutes.setValue(10)
         self._host_bans_path = str(Path(self._tmpdir) / "spamguard_host_bans.json")
         conf.supybot.plugins.SpamGuard.hostBansPath.setValue(self._host_bans_path)
         conf.supybot.plugins.SpamGuard.pendingUnbansPath.setValue(
@@ -2002,6 +2008,156 @@ class SpamGuardTestCase(ChannelPluginTestCase):
         self._plugin._pin_network_values()
         val = conf.supybot.plugins.SpamGuard.relayChannel.get(":othernet")
         self.assertFalse(val._wasSet)
+
+    # ---- probation (2026-12-05, ISC-42/43) ----
+    #
+    # probation_add() is what Shild's _maybe_probation calls for a joiner
+    # it let in but doubted; _check_probation is the watch half that
+    # runs inside doPrivmsg. Both are exercised directly here -- the
+    # Shild->SpamGuard wiring itself is covered by
+    # ShildProbationTestCase in plugins/Shild/test.py. Probation is
+    # WATCH ONLY: the tests below deliberately arm the kill switch and
+    # grant op to prove a probation hit still can never kick or ban.
+
+    _PROBATION_HOST = "203.0.113.60__no_testcap__"
+
+    def _probation_on(self):
+        conf.supybot.plugins.SpamGuard.probation.enabled.setValue(True)
+
+    def _probation_add(self, nick="suspect", ident="~s", host=None):
+        return self._plugin.probation_add(
+            self.irc, self.irc.network, self.channel, nick,
+            ident=ident, host=host or self._PROBATION_HOST)
+
+    def _say(self, nick, text, ident="~s", host=None):
+        self.irc.feedMsg(ircmsgs.privmsg(
+            self.channel, text,
+            prefix=f"{nick}!{ident}@{host or self._PROBATION_HOST}",
+        ))
+
+    def test_probation_disabled_by_default_never_tracks(self):
+        # Default is False -- a call is refused and nothing is watched.
+        self._join("suspect", "~s", self._PROBATION_HOST)
+        self.assertFalse(self._probation_add())
+        self._say("suspect", "free stuff http://spam.example now")
+        self.assertEqual(self._log_records(), [])
+
+    def test_probation_link_logged_and_relayed_but_never_enforced(self):
+        self._probation_on()
+        conf.supybot.plugins.SpamGuard.relayChannel.get(
+            ":" + self.irc.network).setValue("#relay")
+        # Armed AND opped on purpose: probation must still never act.
+        conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(False)
+        self._grant_op(self.channel)
+        try:
+            self._join("suspect", "~s", self._PROBATION_HOST)
+            self.assertTrue(self._probation_add())
+            self.irc.queue.reset()
+            self._say("suspect", "free stuff http://spam.example now")
+
+            self.assertEqual(
+                [m for m in self._queued() if m.command in ("KICK", "MODE")], [])
+            record = self._log_records()[-1]
+            self.assertEqual(record["outcome"], "would-act")
+            self.assertEqual(record["field"], "probation")
+            self.assertIn("link", record["term"])
+            lines = [l for l in self._relayed() if l.startswith("[probation] would act:")]
+            self.assertEqual(len(lines), 1, self._relayed())
+            self.assertIn("suspect", lines[0])
+            # Message text never leaves the machine -- not even to the
+            # relay channel: only the reason strings are reported.
+            self.assertNotIn("spam.example", lines[0])
+            self.assertNotIn("free stuff", lines[0])
+        finally:
+            conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(True)
+
+    def test_probation_clean_message_is_not_flagged(self):
+        self._probation_on()
+        self._join("suspect", "~s", self._PROBATION_HOST)
+        self.assertTrue(self._probation_add())
+        self._say("suspect", "just chatting about the weather")
+        self.assertEqual(self._log_records(), [])
+
+    def test_probation_only_watches_added_nicks(self):
+        self._probation_on()
+        self._join("regular", "~r", "203.0.113.61__no_testcap__")
+        self._say("regular", "free stuff http://spam.example now",
+                  host="203.0.113.61__no_testcap__")
+        self.assertEqual(self._log_records(), [])
+
+    def test_probation_expires_after_minutes(self):
+        self._probation_on()
+        conf.supybot.plugins.SpamGuard.probation.minutes.setValue(10)
+        self._join("suspect", "~s", self._PROBATION_HOST)
+        self.assertTrue(self._probation_add())
+        key = (self.irc.network, self.channel, "suspect")
+        self._plugin._probation[key] = time.time() - 1  # force expiry
+        self._say("suspect", "free stuff http://spam.example now")
+        self.assertEqual(self._log_records(), [])
+
+    def test_probation_never_for_voice_plus_op_capable_registered_or_ignored(self):
+        self._probation_on()
+        # Voiced: voice+ in-channel is never probated.
+        self._join("voicedone", "~v", "203.0.113.62__no_testcap__")
+        self.irc.feedMsg(ircmsgs.IrcMsg(
+            command="MODE", args=(self.channel, "+v", "voicedone"),
+            prefix="ChanServ!ChanServ@services.",
+        ))
+        self.assertFalse(self._probation_add("voicedone", "~v",
+                                             "203.0.113.62__no_testcap__"))
+        # Op-capable hostmask: under world.testing every capability is
+        # granted unless the host carries __no_testcap__ -- a normal
+        # hostmask is therefore always refused (same gotcha _is_exempt
+        # documents).
+        self._join("capable", "~c", "user/trusted")
+        self.assertFalse(self._probation_add("capable", "~c", "user/trusted"))
+        # Registered user (exemptRegistered, default True).
+        nick, ident, host = "reguser", "~g", "203.0.113.63__no_testcap__"
+        prefix = f"{nick}!{ident}@{host}"
+        u = ircdb.users.newUser()
+        u.name = "a-registered-probation"
+        u.addHostmask(prefix)
+        ircdb.users.setUser(u)
+        self._join(nick, ident, host)
+        self.assertFalse(self._probation_add(nick, ident, host))
+        # Ignored host (protection.ignoreHosts).
+        conf.supybot.plugins.SpamGuard.protection.ignoreHosts.setValue(
+            [self._PROBATION_HOST])
+        try:
+            self.assertFalse(self._probation_add())
+        finally:
+            conf.supybot.plugins.SpamGuard.protection.ignoreHosts.setValue([])
+
+    def test_probation_fast_repeats_flag_the_third_identical_message(self):
+        self._probation_on()
+        self._join("suspect", "~s", self._PROBATION_HOST)
+        self.assertTrue(self._probation_add())
+        for _ in range(2):
+            self._say("suspect", "buy my stuff buy my stuff")
+        self.assertEqual(self._log_records(), [])
+        self._say("suspect", "buy my stuff buy my stuff")
+        record = self._log_records()[-1]
+        self.assertEqual(record["outcome"], "would-act")
+        self.assertIn("fast repeats", record["term"])
+
+    def test_probation_channel_advert_is_flagged(self):
+        self._probation_on()
+        self._join("suspect", "~s", self._PROBATION_HOST)
+        self.assertTrue(self._probation_add())
+        self._say("suspect", "join #freechat for free stuff")
+        record = self._log_records()[-1]
+        self.assertEqual(record["outcome"], "would-act")
+        self.assertIn("channel advert", record["term"])
+
+    def test_probation_survives_a_nick_change(self):
+        self._probation_on()
+        self._join("suspect", "~s", self._PROBATION_HOST)
+        self.assertTrue(self._probation_add())
+        self._nick_change("suspect", "newsuspect", "~s", self._PROBATION_HOST)
+        self._say("newsuspect", "free stuff http://spam.example now")
+        record = self._log_records()[-1]
+        self.assertEqual(record["outcome"], "would-act")
+        self.assertEqual(record["target"]["nick"], "newsuspect")
 
 
 class SpamGuardXFallbackTestCase(ChannelPluginTestCase):

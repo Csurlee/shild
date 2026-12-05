@@ -679,7 +679,9 @@ conf.registerGlobalValue(
         (keys: abuseipdb_key, ipqs_key, scamalytics_username,
         scamalytics_key, and the OPTIONAL fallback pair
         scamalytics_username2/scamalytics_key2 -- see reputation.py's
-        module docstring for when the fallback account is used),
+        module docstring for when the fallback account is used -- plus
+        the OPTIONAL telegram_bot_token/telegram_chat_id pair for the
+        F17 Telegram alerts),
         resolved relative to the bot's own
         working directory (runtime/) -- NOT the repo root, so this must be
         "secrets.json", not "runtime/secrets.json" (that was a real bug,
@@ -820,6 +822,14 @@ conf.registerGlobalValue(
         plugins/Shild/enforcement.py.""")),
 )
 conf.registerGlobalValue(
+    Shild.protection, "listedHostBan",
+    registry.Boolean(False, _(
+        """Also ban a join the classifier would let in when DroneBL lists
+        the host or a reputation score is 50 or more. Trusted cloaks,
+        services accounts and ignored hosts are never banned by it, and the
+        kill switch, observe-only and op checks still apply.""")),
+)
+conf.registerGlobalValue(
     Shild.protection, "observeOnlyChannels",
     registry.SpaceSeparatedListOfStrings([], _(
         """Channels, written network/#channel, where Shild analyses, logs
@@ -935,4 +945,32 @@ conf.registerGlobalValue(
         warn-tier silences to actually lift -- a cheap in-memory scan of
         however many are currently tracked, same shape as SpamGuard's
         own hostBanPruneIntervalSecs.""")),
+)
+
+# ---------------------------------------------------------------------
+# Telegram alerts (2026-12-05, ISA F17). The bot token and chat id are
+# NEVER registry values -- they live in the same gitignored secrets file
+# as the reputation keys (secretsPath above), under
+# telegram_bot_token/telegram_chat_id. Everything here is global-admin
+# only for the same reason as the rest of this file.
+# ---------------------------------------------------------------------
+
+conf.registerGroup(Shild, "telegram")
+conf.registerGlobalValue(
+    Shild.telegram, "enabled",
+    registry.Boolean(False, _(
+        """Whether to send a Telegram message with Right/Wrong buttons
+        for each doubtful join the bot let in (the classifier says warn
+        or ban, or the address looks like a proxy or hosting -- never a
+        trusted cloak, services account or ignored host). A button press
+        only records a human-review verdict; it never bans, silences or
+        ignores anyone. Needs telegram_bot_token and telegram_chat_id in
+        the secrets file -- read once at plugin load, so flipping this
+        needs @reload Shild to take effect.""")),
+)
+conf.registerGlobalValue(
+    Shild.telegram, "maxPerHour",
+    registry.PositiveInteger(20, _(
+        """Most Telegram alerts sent in any rolling hour -- a raid of
+        doubtful joins must never turn into a Telegram flood.""")),
 )

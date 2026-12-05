@@ -120,6 +120,7 @@ CATALOG: dict[str, list] = {
         Skip("devin.maxPerDay", "internal tuning"),
         Skip("devin.workDir", "derived: runtime/devin_advisor"),
         Skip("devin.logPath", "derived: data/devin_advice.jsonl"),
+        Skip("telegram.maxPerHour", "internal tuning"),
         Skip("classifier.modelPath", "derived: models/shild_v2.npz under the repo root"),
         Skip("classifier.reloadCheckSecs", "internal tuning"),
         Skip("secretsPath", "derived: always runtime/secrets.json, never asked"),
@@ -203,6 +204,12 @@ CATALOG: dict[str, list] = {
         Skip("evidence.abuseipdbExtreme", "internal ML tuning"),
         Skip("evidence.ipqsExtreme", "internal ML tuning"),
         Skip("evidence.enableSecondaryBanEscalation", "safety valve, correct default"),
+        Ask("protection.listedHostBan", tier="plugin", kind="bool", default=False,
+            question="Ban joins from listed hosts (DroneBL, or an abuse score of 50+)? "
+                     "Bans real users once the kill switch is off"),
+        Ask("telegram.enabled", tier="plugin", kind="bool", default=False,
+            question="Telegram alerts for doubtful joins, with Right/Wrong buttons? "
+                     "(sends nicks and hosts to Telegram; make a bot with @BotFather first)"),
     ],
     "SpamGuard": [
         Skip("enabled", "structural -- driven by install.json's plugins.SpamGuard.channels"),
@@ -268,6 +275,10 @@ CATALOG: dict[str, list] = {
         Skip("cloneScanIntervalSecs", "internal tuning"),
         Skip("cloneScanRepeatSuppressSecs", "internal tuning"),
         Skip("relayRepeatSuppressSecs", "internal tuning"),
+        Ask("probation.enabled", tier="plugin", kind="bool", default=False,
+            question="Watch doubtful newcomers for links and adverts for a few minutes? "
+                     "(reports only, never kicks or bans)"),
+        Skip("probation.minutes", "internal tuning, change later via @config if needed"),
         Skip("words", "legacy migration-only field, superseded by the `spamguard word add` command"),
         Skip("phrases", "legacy migration-only field"),
         Skip("patterns", "legacy migration-only field"),

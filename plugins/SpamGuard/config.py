@@ -646,3 +646,38 @@ conf.registerGlobalValue(
         every single match, the pre-2026-09-02 behavior). Per-plugin-
         instance only -- an @reload clears the tracked state.""")),
 )
+
+# ---------------------------------------------------------------------
+# Probation (2026-12-05, ISA ISC-42/43): Shild calls probation_add() when
+# it lets a joiner in but doubts them (classifier says warn/ban, or the
+# address is a proxy/hosting). For probation.minutes afterwards that
+# user's channel messages are watched for a link, a #channel advert, a
+# mass highlight or fast repeats -- logged and relayed as "[probation]
+# would act: ...". WATCH ONLY by design: probation never kicks, bans,
+# silences or ignores anyone, and trusted cloaks, services accounts,
+# ignored hosts, ops, halfops and voiced users are never placed on it
+# (Shild filters the first three before calling; probation_add re-checks
+# voice+/op-capability/registered/ignoreHosts itself). Global values,
+# not per-channel -- same "real admin decision" reasoning as
+# joinWindowSecs above.
+# ---------------------------------------------------------------------
+
+conf.registerGroup(SpamGuard, "probation")
+conf.registerGlobalValue(
+    SpamGuard.probation, "enabled",
+    registry.Boolean(False, _(
+        """Master switch for probation watching. Default False (safe):
+        with it off, Shild's probation_add() calls are ignored entirely
+        and nothing is tracked or reported. When on, SpamGuard watches
+        the messages of joiners Shild let in but doubted -- see
+        docs/SPAMGUARD.md's probation section. Observation only; it
+        never takes an enforcement action of any kind.""")),
+)
+conf.registerGlobalValue(
+    SpamGuard.probation, "minutes",
+    registry.PositiveInteger(10, _(
+        """How long (minutes) a doubted joiner stays on probation,
+        measured from the JOIN Shild flagged. After expiry their
+        messages are no longer watched (state is also dropped lazily on
+        the next message or add, so nothing accumulates).""")),
+)

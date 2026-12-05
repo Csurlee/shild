@@ -8,7 +8,7 @@ each user as before.
 import supybot
 from supybot import world
 
-__version__ = "1.16"
+__version__ = "1.17"
 __author__ = supybot.authors.unknown
 __contributors__ = {}
 __url__ = "https://github.com/Csurlee/shild"

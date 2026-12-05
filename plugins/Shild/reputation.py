@@ -177,6 +177,14 @@ def load_secrets(path: str) -> dict:
         "scamalytics_key2": (
             os.environ.get("SHILD_SCAMALYTICS_KEY2") or data.get("scamalytics_key2") or None
         ),
+        "telegram_bot_token": (
+            os.environ.get("SHILD_TELEGRAM_BOT_TOKEN")
+            or data.get("telegram_bot_token") or None
+        ),
+        "telegram_chat_id": (
+            os.environ.get("SHILD_TELEGRAM_CHAT_ID")
+            or data.get("telegram_chat_id") or None
+        ),
     }
 
 

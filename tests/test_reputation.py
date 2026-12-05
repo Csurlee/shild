@@ -54,6 +54,7 @@ def test_load_secrets_missing_file_returns_none(tmp_path):
         "abuseipdb_key": None, "ipqs_key": None,
         "scamalytics_username": None, "scamalytics_key": None,
         "scamalytics_username2": None, "scamalytics_key2": None,
+        "telegram_bot_token": None, "telegram_chat_id": None,
     }
 
 

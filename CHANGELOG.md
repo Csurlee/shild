@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.17
+
+- New: Telegram alerts for doubtful joins with Right/Wrong buttons, coloured decisions, reasons, and read-only /status, /last and /check (off by default).
+- New: watch-only probation for doubtful newcomers (off by default).
+- New: optional "listed host" ban rule (`protection.listedHostBan`, off by default).
+- New: `shildmiss` command to record a join the bot should have banned.
+- Web panel and install guide updates.
+- The one-line installer now asks about the listed-host rule, Telegram alerts and probation.
+
 ## 1.16
 
 - Web panel: Devin tab (online status, answers, your marks), overview shows the last 5 answers, active tab highlighted, menu wraps instead of scrolling.

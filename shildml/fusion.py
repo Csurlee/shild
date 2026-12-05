@@ -38,9 +38,10 @@ the other.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
+from . import devin as devin_mod
 from . import evidence as evidence_mod
 
 VALID_ACTIONS = ("allow", "warn", "ban")
@@ -170,6 +171,27 @@ def decide(
     if evidence is None or raw.degraded or raw.action == "allow":
         return raw
     return _apply_gate(raw, evidence, eth)
+
+
+def apply_listed_rule(
+    fused: FusedDecision, evidence: "Optional[evidence_mod.HostEvidence]"
+) -> FusedDecision:
+    """The owner's listed-host rule (2026-12-05): a DroneBL listing or a
+    reputation score of 50+ is a ban on its own, whatever the classifier
+    thinks. The caller applies it only while `protection.listedHostBan` is
+    on. Trust, ignore-list and degraded decisions are left alone.
+    """
+    if (fused.action == "ban" or fused.degraded
+            or fused.source in ("trust", "ignore")):
+        return fused
+    reasons = devin_mod.ban_rule(evidence, None)
+    if not reasons:
+        return fused
+    return replace(
+        fused, action="ban", source="classifier+evidence",
+        reason=f"listed-host rule: {', '.join(reasons)}",
+        gate_applied=True, gate_rule="listed_host_ban",
+    )
 
 
 def trusted_bypass(evidence: "evidence_mod.HostEvidence") -> FusedDecision:

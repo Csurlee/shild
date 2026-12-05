@@ -154,6 +154,7 @@ from . import heuristics
 from . import hostbans
 from . import matcher
 from . import mojibake
+from . import probation as probation_mod
 from . import termpreview
 from . import terms as termstore
 
@@ -212,7 +213,7 @@ def _run_scheduled_black_sweep(term_id: int) -> None:
 # the JSONL log, spamguardstatus).
 _HEURISTIC_IDS = {"flood": -1, "hilight": -2, "caps": -3, "mojibake": -4, "raid": -5,
                    "host_history": -6, "group_flood": -7, "clone_scan": -8,
-                   "repeat_chars": -9, "host_watch": -10}
+                   "repeat_chars": -9, "host_watch": -10, "probation": -11}
 
 
 def _heuristic_term(category: str, text: str) -> termstore.Term:
@@ -278,6 +279,16 @@ class SpamGuard(callbacks.Plugin):
         # @reload precedent -- see _relay_throttled's docstring for why
         # this exists at all.
         self._no_action_relay_seen: dict[tuple[str, str, str, str, str], float] = {}
+        # (network, channel, nick) -> probation expiry timestamp
+        # (2026-12-05, ISC-42/43). Populated ONLY by probation_add() --
+        # called by Shild when it lets a joiner in but doubts them --
+        # and only while probation.enabled is on. WATCH ONLY: nothing
+        # in this plugin ever acts on probation state; _check_probation
+        # logs and relays "[probation] would act: ..." and stops.
+        self._probation: dict[tuple[str, str, str], float] = {}
+        # Rolling identical-text history behind the "fast repeats"
+        # probation signal -- see probation.py's FastRepeats.
+        self._probation_repeats = probation_mod.FastRepeats()
         self._stats = {"messages": 0, "matches": 0, "enforced": 0}
         self._unbans = UnbanQueue(
             self.registryValue("pendingUnbansPath"), "spamguard-unban",
@@ -769,6 +780,10 @@ class SpamGuard(callbacks.Plugin):
         # heuristic's own behavior, which is a separate decision.
         for key in [k for k in self._joins if k[0] == network and k[2] == old_nick]:
             self._joins[(key[0], key[1], new_nick)] = self._joins.pop(key)
+        # Same carry-across-rename for probation (2026-12-05) -- a
+        # probationer renicking mid-window must not lose the watch.
+        for key in [k for k in self._probation if k[0] == network and k[2] == old_nick]:
+            self._probation[(key[0], key[1], new_nick)] = self._probation.pop(key)
 
         term = matcher.first_match(self._nick_matchers, new_nick) if new_nick else None
         if term is None:
@@ -868,6 +883,8 @@ class SpamGuard(callbacks.Plugin):
 
         text = ircutils.stripFormatting(msg.args[1]) if len(msg.args) > 1 else ""
         nick, ident, host = msg.nick, msg.user, msg.host
+
+        self._check_probation(irc, channel, nick, ident, host, text)
 
         term = matcher.first_match(self._content_matchers, text)
         if term is not None:
@@ -1112,6 +1129,100 @@ class SpamGuard(callbacks.Plugin):
         wanted = host.lower()
         return any(entry.lower() == wanted
                    for entry in self.registryValue("protection.ignoreHosts"))
+
+    # ---- probation (2026-12-05, ISC-42/43) ----
+
+    def _prune_probation(self, now: float) -> None:
+        stale = [key for key, expires in self._probation.items() if now >= expires]
+        for key in stale:
+            self._probation.pop(key, None)
+        self._probation_repeats.prune(now)
+
+    def probation_add(self, irc, network, channel, nick, ident="", host="") -> bool:
+        """Marks (network, channel, nick) for probation watching for
+        probation.minutes. Called by Shild's _maybe_probation when it
+        lets a joiner in but doubts them -- Shild has already excluded
+        trusted cloaks, services accounts and its own ignoreList before
+        calling (see plugins/Shild/probation.py's doubted()); this
+        re-checks the exclusions that live on THIS side: probation.
+        enabled itself, voice+/op-capability/registered (the same
+        exemption set _is_exempt uses), and protection.ignoreHosts.
+        Returns True iff the nick is actually being watched. Watch-only
+        by construction: the only thing this ever leads to is
+        _check_probation's log+relay."""
+        if not self.registryValue("probation.enabled"):
+            return False
+        if not nick or nick == irc.nick:
+            return False
+        now = time.time()
+        self._prune_probation(now)
+        chan_state = irc.state.channels.get(channel)
+        if chan_state is not None and chan_state.isVoicePlus(nick):
+            return False
+        if ident and host:
+            prefix = f"{nick}!{ident}@{host}"
+            cap = ircdb.makeChannelCapability(channel, "op")
+            if ircdb.checkCapability(prefix, cap):
+                return False
+            if self.registryValue("exemptRegistered"):
+                try:
+                    ircdb.users.getUserId(prefix)
+                    return False
+                except KeyError:
+                    pass
+        if self._is_ignored_host(host):
+            return False
+        self._probation[(network, channel, nick)] = (
+            now + self.registryValue("probation.minutes") * 60.0)
+        return True
+
+    def _check_probation(self, irc, channel, nick, ident, host, text: str) -> None:
+        """The watch half of probation: for a nick still inside its
+        probation window, flag a message carrying a link, a #channel
+        advert, a mass highlight or fast repeats -- logged and relayed
+        as "[probation] would act: ...", and NOTHING else. There is
+        deliberately no path from here to _handle_match/_enforce: even
+        with the kill switch off and real op, a probation hit can never
+        kick, ban, quiet or ignore anyone (ISC-43). Runs before the
+        ordinary matchers in doPrivmsg so a probationer's real term
+        match still reaches _handle_match normally afterwards --
+        probation adds observation, it never replaces or suppresses the
+        existing pipeline. Only the reason strings (never the message
+        text) leave this machine: the JSONL record and the relay line
+        carry "link"/"channel advert"/etc., not what was said."""
+        if not self.registryValue("probation.enabled"):
+            return
+        network = irc.network
+        key = (network, channel, nick)
+        expires = self._probation.get(key)
+        if expires is None:
+            return
+        now = time.time()
+        if now >= expires:
+            self._probation.pop(key, None)
+            return
+        chan_state = irc.state.channels.get(channel)
+        channel_nicks = chan_state.users if chan_state is not None else ()
+        reasons = probation_mod.message_reasons(
+            text, channel=channel, channel_nicks=channel_nicks,
+            exclude_nick=nick,
+            hilight_limit=self.registryValue("hilightNickLimit"),
+            hilight_min_len=self.registryValue("hilightMinNickLen"))
+        repeats = self._probation_repeats.count(key, text, now)
+        if repeats >= probation_mod.FAST_REPEAT_LIMIT:
+            reasons.append(f"fast repeats ({repeats}x)")
+        if not reasons:
+            return
+        detail = ", ".join(reasons)
+        term = _heuristic_term("probation", detail)
+        self._stats["matches"] += 1
+        self._log(network=network, channel=channel, nick=nick, ident=ident,
+                   host=host, term=term, field="probation", outcome="would-act")
+        self._relay_throttled(
+            irc, network=network, channel=channel, host=host, field="probation",
+            outcome="would-act",
+            text=f"[probation] would act: {nick} ({ident}@{host}) in "
+                 f"{network}/{channel} -- {detail}")
 
     def web_add_ignore(self, host: str):
         """Same contract as Shild.web_add_ignore: (ok, flash_code), host

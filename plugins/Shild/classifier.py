@@ -37,6 +37,15 @@ class ClassifierWrapper:
         reload."""
         return self._clf.reload()
 
+    def explain(
+        self, nick: str, ident: str, host: str,
+        join_rate: float = 0.0, account_present: bool = False, cross_chan_count: int = 0,
+    ) -> list:
+        return self._clf.explain(
+            nick, ident, host, join_rate=join_rate,
+            account_present=account_present, cross_chan_count=cross_chan_count,
+        )
+
     def predict(
         self, nick: str, ident: str, host: str,
         join_rate: float = 0.0, account_present: bool = False, cross_chan_count: int = 0,

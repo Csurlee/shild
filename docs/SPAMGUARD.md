@@ -181,6 +181,26 @@ in place of a real TermStore id, since these aren't user-managed text entries �
 `spamguardstatus`, run **in a channel**, shows that channel's on/off state for all seven on a second
 reply line.
 
+## Probation: watch-only newcomer scrutiny (2026-12-05)
+
+Off by default (`plugins.SpamGuard.probation.enabled`, global). When on, Shild calls
+`probation_add()` for every JOIN it **lets in but doubts** — the classifier's top action is
+`warn` or `ban`, the fused verdict is `warn`/`ban`, or the host's evidence flags it as a
+proxy/VPN or datacenter/hosting address (`plugins.Shild.probation.doubted()` holds the exact
+rule). Trusted cloaks, services accounts and Shild's own ignore list never reach the call;
+`probation_add` itself re-refuses voice+/op-capability/registered users and
+`protection.ignoreHosts`.
+
+For `probation.minutes` (default 10) after that join, the user's channel messages are watched
+for four signals — a link, a `#channel` advert, a mass highlight, or fast repeats (the same
+normalized text 3+ times in 10s). A hit is logged (`field: "probation"`,
+`outcome: "would-act"`) and relayed to `relayChannel` as `[probation] would act: ...`.
+
+**Probation never kicks, bans, silences or ignores anyone** — there is no code path from a
+probation hit to `_handle_match`/`_enforce`, even with the kill switch off and real op. Only
+the reason strings are reported; message text never leaves the machine (not even to the
+relay channel).
+
 ## Commands
 
 All five commands are **owner-only**.

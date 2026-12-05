@@ -583,12 +583,47 @@ Your marks on the devin tab (the right call: allow, warn or ban) become
 examples: the newest six go with each new question as check results, classifier
 verdict and your call, without nick, ident, host, IP, channel or network.
 
+With `protection.listedHostBan` on (default off), a join that would be let in is
+banned when DroneBL lists the host or a reputation score is 50 or more.
+
 Devin bans only while `devin.banEnabled` is on (default off; "Devin banning" on
 the panel), it answers ban, and the rule is met. The ban goes through the normal
 Shild path, so the kill switch, observe-only list and op check still apply.
 
 Devin runs with all tools denied (`shildml/devin.py`). Limits:
 `devin.maxPerHour`, `devin.maxPerDay`. Requires `~/.local/bin/devin`, logged in.
+
+## Telegram alerts
+
+With `plugins.Shild.telegram.enabled True` (default off), a join the bot
+let in but doubted — the classifier says warn or ban, or the address is
+flagged as a proxy or hosting — is sent to your Telegram chat with **Right**
+and **Wrong** buttons. Right records verdict `allow`, Wrong records `ban`,
+in `data/human_reviews.jsonl` in the same `allow_review` shape `shildmiss`
+writes. A press never bans, silences or ignores anyone, and only presses
+from the configured private chat count (a
+group chat id does not work).
+
+Decisions show as 🔴 BAN, 🟡 WARN or 🟢 ALLOW. After a press the buttons go
+away and the alert shows your answer, so alerts that still have buttons are
+the unanswered ones. Alerts sent before a restart expire.
+
+Alerts and `/check` also show what the IP checks found, and for a warn or ban
+verdict an estimate of which part (nick, ident, host or behaviour) pushed the
+classifier there.
+
+Read-only commands in that chat: `/status` (channels and whether banning is
+armed), `/last` (the newest join decisions) and `/check <nick>`. They change
+nothing and send nothing on IRC. Trusted cloaks, services accounts and
+ignored hosts never alert.
+
+Setup: create a bot with @BotFather, add `"telegram_bot_token"` and
+`"telegram_chat_id"` (message your bot once, then read the chat id from
+`getUpdates`) to `runtime/secrets.json` — never the registry — then set
+`telegram.enabled` and `@reload Shild`. Alerts carry nick, host, channel
+and the bot's decision only — no message text — and are capped by
+`telegram.maxPerHour` (default 20). All Telegram traffic runs on its own
+thread; if Telegram is unreachable the bot carries on regardless.
 
 ## Keeping the local lists current
 

@@ -14,6 +14,19 @@ from . import artifact as _artifact
 from . import features as _features
 
 
+# Feature positions per part (see features.FEATURE_NAMES), and a few
+# unremarkable joins whose average stands in for "ordinary".
+_PARTS = (("nick", slice(0, 8)), ("ident", slice(8, 12)),
+          ("host", slice(12, 19)), ("behaviour", slice(19, 22)))
+_ORDINARY_JOINS = (
+    ("Martin", "martin", "p5b0a1234.dip0.t-ipconnect.de"),
+    ("sarah_k", "~sarah", "cpc12-oxfd.cable.virginm.net"),
+    ("andrei", "~andrei", "static-home.digi.ro"),
+    ("Peter78", "~peter", "host86.btcentralplus.com"),
+)
+EXPLAIN_MIN = 0.05
+
+
 def _softmax(x: np.ndarray) -> np.ndarray:
     x = x - np.max(x)
     e = np.exp(x)
@@ -93,6 +106,44 @@ class Classifier:
             x = x @ layer["w"].T + layer["b"]
             x = _ACTIVATIONS[layer["act"]](x)
         return x
+
+    def explain(
+        self,
+        nick: str,
+        ident: str,
+        host: str,
+        join_rate: float = 0.0,
+        account_present: bool = False,
+        cross_chan_count: int = 0,
+    ) -> list:
+        """An ESTIMATE of what pushed this join toward warn/ban: each part
+        of the features is swapped for an ordinary one and the drop in
+        P(not allow) is its share. Returns [(part, drop)], biggest first,
+        for drops of at least EXPLAIN_MIN. Changes nothing."""
+        if not self.available:
+            return []
+        actions = self._meta.get("actions", _features.ACTIONS)
+        allow = actions.index("allow")
+        vec = np.asarray(_features.extract(
+            nick, ident, host, join_rate=join_rate,
+            account_present=account_present,
+            cross_chan_count=cross_chan_count), dtype=np.float32)
+        ordinary = np.asarray(
+            [_features.extract(*join, cross_chan_count=1)
+             for join in _ORDINARY_JOINS], dtype=np.float32).mean(axis=0)
+
+        def doubt(x) -> float:
+            return 1.0 - float(_softmax(self._forward(x))[allow])
+
+        base = doubt(vec)
+        out = []
+        for part, where in _PARTS:
+            swapped = vec.copy()
+            swapped[where] = ordinary[where]
+            drop = base - doubt(swapped)
+            if drop >= EXPLAIN_MIN:
+                out.append((part, drop))
+        return sorted(out, key=lambda item: -item[1])
 
     def predict(
         self,

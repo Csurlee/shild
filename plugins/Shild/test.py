@@ -147,6 +147,18 @@ class ShildTestCase(ChannelPluginTestCase):
         # they keep testing exactly what they say they test: the
         # classifier-confident fast path, synchronous, no network needed.
         conf.supybot.plugins.Shild.evidence.enabled.setValue(False)
+        # Telegram alerts (F17): a fake secrets file so __init__ builds a
+        # TelegramAlerter (never started -- telegram.enabled stays False
+        # here; individual tests install a recorder instead). Same
+        # cross-test reset discipline as the values above.
+        self._secrets_path = str(Path(self._tmpdir) / "secrets.json")
+        Path(self._secrets_path).write_text(json.dumps({
+            "telegram_bot_token": "test-token",
+            "telegram_chat_id": "424242",
+        }))
+        conf.supybot.plugins.Shild.secretsPath.setValue(self._secrets_path)
+        conf.supybot.plugins.Shild.telegram.enabled.setValue(False)
+        conf.supybot.plugins.Shild.telegram.maxPerHour.setValue(20)
         super().setUp()
 
         # shildstatus/shildreport/shildcheck are owner-only (2026-08-09) --
@@ -409,6 +421,25 @@ class ShildTestCase(ChannelPluginTestCase):
         fused = enforced[0][6]
         self.assertEqual((fused.action, fused.source), ("ban", "devin"))
 
+    def test_listed_host_rule_only_when_switched_on(self):
+        plugin = self.irc.getCallback("Shild")
+        listed = evidence_mod.HostEvidence(dronebl_type="IRC Drone")
+        let_in = fusion.FusedDecision(
+            action="allow", confidence=0.5, source="classifier", reason="x")
+        self.assertIs(plugin._listed_rule("203.0.113.7", let_in, listed), let_in)
+        conf.supybot.plugins.Shild.protection.listedHostBan.setValue(True)
+        try:
+            out = plugin._listed_rule("203.0.113.7", let_in, listed)
+            self.assertEqual((out.action, out.gate_rule), ("ban", "listed_host_ban"))
+            plugin._is_ignored = lambda host: True
+            try:
+                self.assertIs(
+                    plugin._listed_rule("203.0.113.7", let_in, listed), let_in)
+            finally:
+                del plugin._is_ignored
+        finally:
+            conf.supybot.plugins.Shild.protection.listedHostBan.setValue(False)
+
     def test_devin_not_asked_when_spamguard_already_banned(self):
         conf.supybot.plugins.Shild.devin.enabled.setValue(True)
         ev = evidence_mod.HostEvidence(dnsbl_hits=["example.dnsbl"])
@@ -564,6 +595,43 @@ class ShildTestCase(ChannelPluginTestCase):
     def _reviews(self):
         return [json.loads(line)
                 for line in Path(self._reviews_path).read_text().splitlines()]
+
+    def _logged_join(self, action="allow", host="203.0.113.50"):
+        with open(conf.supybot.plugins.Shild.shadowDataPath(), "a") as handle:
+            handle.write(json.dumps({
+                "ts": 1234.5, "event_type": "join", "network": "test",
+                "channel": self.channel, "nick": "Missed", "ident": "~m",
+                "host": host, "fused": {"action": action}}) + "\n")
+
+    def _miss(self, text):
+        self._queued()
+        self.irc.feedMsg(ircmsgs.privmsg(
+            self.irc.nick, text, prefix=self.prefix))
+        return self._queued()
+
+    def test_shildmiss_only_marks(self):
+        self._logged_join()
+        sent = self._miss("shildmiss missed")
+        self.assertIn("Nothing banned", " ".join(m.args[-1] for m in sent))
+        self.assertEqual([m for m in sent if m.command in ("MODE", "KICK")], [])
+        mark = self._reviews()[-1]
+        self.assertEqual(
+            (mark["kind"], mark["verdict"], mark["target_ts"], mark["host"],
+             mark["original_fused_action"]),
+            ("allow_review", "ban", 1234.5, "203.0.113.50", "allow"))
+
+    def test_shildmiss_ban_needs_the_nick_still_there(self):
+        self._logged_join()
+        sent = self._miss("shildmiss Missed ban")
+        self.assertIn("no longer in", " ".join(m.args[-1] for m in sent))
+        self.assertEqual([m for m in sent if m.command in ("MODE", "KICK")], [])
+
+    def test_shildmiss_skips_a_join_already_banned(self):
+        self._logged_join(action="ban")
+        before = Path(self._reviews_path)
+        sent = self._miss("shildmiss Missed")
+        self.assertIn("already decided", " ".join(m.args[-1] for m in sent))
+        self.assertFalse(before.exists() and before.read_text())
 
     def test_shildreview_wrong_unbans_and_ignores(self):
         self._ban_once()
@@ -1648,6 +1716,174 @@ class ShildTestCase(ChannelPluginTestCase):
         val = conf.supybot.plugins.Shild.relayChannel.get(":othernet")
         self.assertFalse(val._wasSet)
 
+    # ---- Telegram alerts (F17 / ISC-44, ISC-45) ----
+
+    class _FakeTelegram:
+        """Records alert() calls; never touches the network."""
+        def __init__(self):
+            self.alerts = []
+
+        def alert(self, review, text):
+            self.alerts.append((review, text))
+            return True
+
+        def stop(self, timeout=8.0):
+            pass  # die() calls this; nothing was ever started
+
+    def _fake_telegram(self, enabled=True):
+        cb = self.irc.getCallback("Shild")
+        fake = self._FakeTelegram()
+        cb._telegram = fake
+        conf.supybot.plugins.Shild.telegram.enabled.setValue(enabled)
+        return cb, fake
+
+    def _alert_join(self, cb, *, fused_action="warn", classifier_action="warn",
+                    evidence=None, account=None, event_type="join",
+                    host="203.0.113.50", nick="doubter"):
+        fused = fusion.FusedDecision(
+            action=fused_action, confidence=0.9, source="classifier",
+            reason="test")
+        classifier = fusion.ClassifierResult(classifier_action, 0.9,
+                                             [0.05, 0.9, 0.05])
+        cb._maybe_alert_telegram(
+            self.irc.network, self.channel, event_type, nick, "~id", host,
+            account, classifier, fused, evidence, {"ts": 123.0})
+
+    def test_telegram_status_and_check_read_the_live_plugin(self):
+        cb = self.irc.getCallback("Shild")
+        cb._snapshot_joined()
+        status = cb._telegram_command("/status", "")
+        self.assertIn(self.channel, status)
+        self.assertIn("Shild banning:", status)
+        self.assertIn("No logged join", cb._telegram_command("/check", "nobody"))
+
+    def test_telegram_disabled_by_default_sends_nothing(self):
+        cb, fake = self._fake_telegram(enabled=False)
+        self._alert_join(cb)
+        self.assertEqual(fake.alerts, [])
+
+    def test_telegram_doubtful_join_alerts_with_decision(self):
+        cb, fake = self._fake_telegram()
+        self._alert_join(cb)
+        self.assertEqual(len(fake.alerts), 1)
+        review, text = fake.alerts[0]
+        self.assertIn("doubter", text)
+        self.assertIn("203.0.113.50", text)
+        self.assertIn(self.channel, text)
+        self.assertIn("Decision: 🟡 WARN", text)
+        self.assertIn("Classifier: 🟡 WARN", text)
+        self.assertEqual(review["target_ts"], 123.0)
+        self.assertEqual(review["nick"], "doubter")
+        self.assertEqual(review["host"], "203.0.113.50")
+        self.assertEqual(review["original_fused_action"], "warn")
+
+    def test_telegram_clean_classifier_allow_no_alert(self):
+        cb, fake = self._fake_telegram()
+        self._alert_join(cb, fused_action="allow", classifier_action="allow")
+        self.assertEqual(fake.alerts, [])
+
+    def test_telegram_geo_proxy_address_alerts_despite_allow_classifier(self):
+        cb, fake = self._fake_telegram()
+        ev = evidence_mod.HostEvidence(geo_proxy=True)
+        self._alert_join(cb, fused_action="allow", classifier_action="allow",
+                         evidence=ev)
+        self.assertEqual(len(fake.alerts), 1)
+
+    def test_telegram_geo_hosting_address_alerts(self):
+        cb, fake = self._fake_telegram()
+        ev = evidence_mod.HostEvidence(geo_hosting=True)
+        self._alert_join(cb, fused_action="allow", classifier_action="allow",
+                         evidence=ev)
+        self.assertEqual(len(fake.alerts), 1)
+
+    def test_telegram_ban_decision_never_alerts(self):
+        cb, fake = self._fake_telegram()
+        self._alert_join(cb, fused_action="ban", classifier_action="ban")
+        self.assertEqual(fake.alerts, [])
+
+    def test_telegram_trusted_cloak_never_alerts(self):
+        cb, fake = self._fake_telegram()
+        ev = evidence_mod.HostEvidence(trust_tier=evidence_mod.TRUST_STRONG)
+        self._alert_join(cb, evidence=ev)
+        self.assertEqual(fake.alerts, [])
+        # ...and the fused.source="trust" bypass shape too.
+        fused = fusion.trusted_bypass(ev)
+        classifier = fusion.ClassifierResult("warn", 0.9, [0.05, 0.9, 0.05])
+        cb._maybe_alert_telegram(
+            self.irc.network, self.channel, "join", "doubter", "~id",
+            "user/cloak.host", None, classifier, fused, ev, {"ts": 1.0})
+        self.assertEqual(fake.alerts, [])
+
+    def test_telegram_services_account_never_alerts(self):
+        cb, fake = self._fake_telegram()
+        self._alert_join(cb, account="NickServ")
+        self.assertEqual(fake.alerts, [])
+        ev = evidence_mod.HostEvidence(account_present=True)
+        self._alert_join(cb, evidence=ev)
+        self.assertEqual(fake.alerts, [])
+
+    def test_telegram_ignored_host_never_alerts(self):
+        conf.supybot.plugins.Shild.ignoreList.setValue(["203.0.113.50"])
+        cb, fake = self._fake_telegram()
+        self._alert_join(cb)
+        self.assertEqual(fake.alerts, [])
+
+    def test_telegram_degraded_decision_never_alerts(self):
+        cb, fake = self._fake_telegram()
+        fused = fusion.FusedDecision(
+            action="allow", confidence=0.0, source="degraded",
+            reason="x", degraded=True, degraded_reason="no_ollama_consulted",
+            label_quality="unusable")
+        classifier = fusion.ClassifierResult("warn", 0.9, [0.05, 0.9, 0.05])
+        cb._maybe_alert_telegram(
+            self.irc.network, self.channel, "join", "doubter", "~id",
+            "203.0.113.50", None, classifier, fused, None, {"ts": 1.0})
+        self.assertEqual(fake.alerts, [])
+
+    def test_telegram_messages_never_alert(self):
+        cb, fake = self._fake_telegram()
+        self._alert_join(cb, event_type="message")
+        self.assertEqual(fake.alerts, [])
+
+    def test_telegram_end_to_end_doubtful_join(self):
+        """A real JOIN through the whole pipeline: warn-biased classifier
+        -> fused warn -> exactly one alert carrying the join's details."""
+        cb, fake = self._fake_telegram()
+        _write_dummy_model(self._model_path, bias_toward="warn")
+        cb._classifier._clf.reload()
+        conf.supybot.plugins.Shild.enabled.get(self.channel).setValue(True)
+        self.irc.feedMsg(
+            self._make_join("doubter", "~id", "203.0.113.51", self.channel))
+        self.assertEqual(len(fake.alerts), 1)
+        review, text = fake.alerts[0]
+        self.assertIn("doubter", text)
+        self.assertEqual(review["nick"], "doubter")
+        self.assertEqual(review["channel"], self.channel)
+
+    def test_telegram_review_writes_same_record_as_shildmiss(self):
+        cb = self.irc.getCallback("Shild")
+        cb._telegram_review({
+            "target_ts": 111.0, "network": "testnet", "channel": "#c",
+            "nick": "doubter", "ident": "~id", "host": "203.0.113.50",
+            "original_fused_action": "warn",
+        }, "ban", "telegram:9")
+        lines = Path(self._reviews_path).read_text().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        rec = json.loads(lines[0])
+        self.assertEqual(rec["kind"], "allow_review")
+        self.assertEqual(rec["verdict"], "ban")
+        self.assertEqual(rec["reviewer"], "telegram:9")
+        self.assertEqual(rec["note"], "telegram button")
+        self.assertEqual(rec["target_ts"], 111.0)
+        self.assertEqual(rec["nick"], "doubter")
+        self.assertEqual(rec["host"], "203.0.113.50")
+        self.assertEqual(rec["original_fused_action"], "warn")
+        self.assertIsNone(rec["ban_id"])
+        # A press records a verdict only -- it must never produce an
+        # enforcement or silence record.
+        self.assertFalse(Path(self._enforcement_path).exists())
+        self.assertFalse(Path(self._silence_log_path).exists())
+
     def _queued(self):
         """All messages currently queued to be sent, without dequeuing
         them (avoids the outgoing-queue's real-time throttling, which
@@ -1726,6 +1962,12 @@ class ShildXFallbackTestCase(ChannelPluginTestCase):
         conf.supybot.plugins.Shild.ignoreList.setValue([])
         conf.supybot.plugins.Shild.decisionCache.enabled.setValue(True)
         conf.supybot.plugins.Shild.decisionCache.ttlSecs.setValue(1800.0)
+        # Same cross-test reset as ShildTestCase.setUp: a leaked
+        # telegram.enabled=True plus ShildTestCase's fake secretsPath
+        # would make THIS class's plugin __init__ start a real
+        # TelegramAlerter thread polling api.telegram.org.
+        conf.supybot.plugins.Shild.telegram.enabled.setValue(False)
+        conf.supybot.plugins.Shild.secretsPath.setValue("secrets.json")
 
         super().setUp()
 
@@ -1904,6 +2146,9 @@ class ShildConfigTestCase(ChannelPluginTestCase):
         conf.supybot.plugins.UndernetX.enforcement.preferXCommands.get(
             self.channel).setValue(True)
         conf.supybot.plugins.UndernetX.enforcement.xFallbackEnabled.setValue(False)
+        # Same cross-test reset as ShildTestCase.setUp -- see its comment.
+        conf.supybot.plugins.Shild.telegram.enabled.setValue(False)
+        conf.supybot.plugins.Shild.secretsPath.setValue("secrets.json")
 
         super().setUp()
 
@@ -2010,3 +2255,93 @@ class ShildConfigTestCase(ChannelPluginTestCase):
                      "UndernetX.enforcement.xFallbackEnabled: disabled"):
             self.assertIn(line, lines_a)
             self.assertIn(line, lines_b)
+
+
+class ShildProbationTestCase(ChannelPluginTestCase):
+    """ISC-42 wiring (2026-12-05): a JOIN Shild lets in but doubts is
+    handed to SpamGuard.probation_add(); trusted/enforced/disabled cases
+    are not. Uses the same dummy ban-biased classifier model as
+    ShildTestCase -- classifier_act 0.5 makes every join a confident
+    `ban` verdict, and Shild's kill switch stays ON so nothing is ever
+    really enforced: exactly the "let in but doubted" shape probation
+    exists for.
+    """
+
+    plugins = ("Shild", "SpamGuard")
+
+    def setUp(self):
+        self._tmpdir = tempfile.mkdtemp()
+        self._model_path = str(Path(self._tmpdir) / "model.npz")
+        self._data_path = str(Path(self._tmpdir) / "shadow.jsonl")
+        _write_dummy_model(self._model_path, bias_toward="ban")
+
+        conf.supybot.plugins.Shild.classifier.modelPath.setValue(self._model_path)
+        conf.supybot.plugins.Shild.shadowDataPath.setValue(self._data_path)
+        conf.supybot.plugins.Shild.enabled.get(self.channel).setValue(True)
+        # evidence off keeps every join on the synchronous
+        # classifier-confident path -- no worker thread, no network.
+        conf.supybot.plugins.Shild.evidence.enabled.setValue(False)
+        conf.supybot.plugins.Shild.protection.killSwitch.setValue(True)
+        conf.supybot.plugins.Shild.thresholds.classifierAct.setValue(0.5)
+        conf.supybot.plugins.Shild.decisionCache.enabled.setValue(True)
+        conf.supybot.plugins.Shild.decisionCache.ttlSecs.setValue(1800.0)
+        conf.supybot.plugins.Shild.ignoreList.setValue([])
+        conf.supybot.networks.setValue([])
+
+        self._sg_terms_path = str(Path(self._tmpdir) / "spamguard_terms.json")
+        self._sg_host_bans_path = str(Path(self._tmpdir) / "spamguard_host_bans.json")
+        conf.supybot.plugins.SpamGuard.termsPath.setValue(self._sg_terms_path)
+        conf.supybot.plugins.SpamGuard.hostBansPath.setValue(self._sg_host_bans_path)
+        conf.supybot.plugins.SpamGuard.pendingUnbansPath.setValue(
+            self._sg_host_bans_path + ".unbans")
+        conf.supybot.plugins.SpamGuard.enabled.get(self.channel).setValue(True)
+        conf.supybot.plugins.SpamGuard.probation.enabled.setValue(True)
+        conf.supybot.plugins.SpamGuard.probation.minutes.setValue(10)
+        super().setUp()
+
+    def _queued(self):
+        q = self.irc.queue
+        return list(q.highpriority) + list(q.normal) + list(q.lowpriority)
+
+    def _join(self, nick, ident="~i", host="203.0.113.70__no_testcap__"):
+        self.irc.feedMsg(ircmsgs.IrcMsg(
+            command="JOIN", args=(self.channel,),
+            prefix=f"{nick}!{ident}@{host}"))
+
+    def _probation_keys(self):
+        cb = self.irc.getCallback("SpamGuard")
+        return {(k[1], k[2]) for k in cb._probation}
+
+    def test_doubtful_join_reaches_spamguard_probation(self):
+        self._join("doubter")
+        self.assertIn((self.channel, "doubter"), self._probation_keys())
+
+    def test_probation_disabled_means_no_tracking(self):
+        conf.supybot.plugins.SpamGuard.probation.enabled.setValue(False)
+        self._join("doubter2")
+        self.assertEqual(self._probation_keys(), set())
+
+    def test_trusted_cloak_join_is_never_probated(self):
+        # evidence on + a registered cloak: Tier 0 trust resolves the
+        # join to allow before any doubt can form, even though the
+        # classifier itself says ban.
+        conf.supybot.plugins.Shild.evidence.enabled.setValue(True)
+        self._join("cloaked", host="user/alice")
+        self.assertEqual(self._probation_keys(), set())
+
+    def test_enforced_ban_is_not_probated(self):
+        # kill switch off + real op: the ban verdict becomes a REAL
+        # kick+ban, so the user was not "let in" -- nothing to watch.
+        conf.supybot.plugins.Shild.protection.killSwitch.setValue(False)
+        self.irc.feedMsg(ircmsgs.IrcMsg(
+            command="MODE", args=(self.channel, "+o", self.irc.nick),
+            prefix="ChanServ!ChanServ@services.",
+        ))
+        try:
+            self._join("banneduser")
+            self.assertEqual(self._probation_keys(), set())
+            self.assertTrue(
+                any(m.command == "KICK" for m in self._queued()),
+                "expected the ban verdict to actually enforce")
+        finally:
+            conf.supybot.plugins.Shild.protection.killSwitch.setValue(True)

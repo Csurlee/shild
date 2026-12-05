@@ -286,6 +286,9 @@ def run_wizard(p: Prompter, existing_spec: Optional[dict] = None, existing_secre
                 if val is not None:
                     _set_dotted(entry, cat_entry.path, val)
 
+        if entry.get("telegram", {}).get("enabled"):
+            entry["telegram"]["enabled"] = _ask_telegram(p, secrets)
+
         plugins[plugin_name] = entry
 
     if p.ask_bool("\nConfigure advanced settings?", False):
@@ -313,6 +316,26 @@ def run_wizard(p: Prompter, existing_spec: Optional[dict] = None, existing_secre
         "advanced": advanced,
     }
     return new_spec, secrets
+
+
+def _ask_telegram(p: Prompter, secrets: dict) -> bool:
+    """Token and chat id go to secrets.json. Returns True only when both
+    are usable; alerts stay off otherwise."""
+    token = p.ask_secret("  Telegram bot token from @BotFather",
+                         already_set=bool(secrets.get("telegram_bot_token")))
+    if token:
+        secrets["telegram_bot_token"] = token
+    p.say("  Send your bot one message, then read the chat id from "
+          "https://api.telegram.org/bot<TOKEN>/getUpdates (\"chat\":{\"id\":...).")
+    chat = p.ask_str("  Your private chat id", str(secrets.get("telegram_chat_id", "")))
+    if chat.isdigit():
+        secrets["telegram_chat_id"] = chat
+    else:
+        secrets.pop("telegram_chat_id", None)
+    if secrets.get("telegram_bot_token") and secrets.get("telegram_chat_id"):
+        return True
+    p.say("  Telegram alerts stay off: a token and a numeric private chat id are both needed.")
+    return False
 
 
 def _set_dotted(d: dict, path: str, value: object) -> None:

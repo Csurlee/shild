@@ -42,6 +42,7 @@ import asyncio
 import dataclasses
 import functools
 import itertools
+import json
 import threading
 import time
 from pathlib import Path
@@ -49,7 +50,7 @@ from typing import Optional
 
 import aiohttp
 from supybot import callbacks, conf, ircmsgs, ircutils, log, registry, schedule, world
-from supybot.commands import additional, wrap
+from supybot.commands import additional, optional, wrap
 
 from shildml import devin
 from shildml import evidence as evidence_mod
@@ -60,8 +61,11 @@ from shildml.unbans import UnbanQueue
 from . import enforcement
 from . import keepsettings
 from . import ollama as ollama_client
+from . import probation
 from . import prompts
 from . import proxyscan
+from . import telegram
+from . import telegram_commands
 from .ban_ids import BanIdStore
 from .budget import BudgetManager, ProviderLimits
 from .classifier import ClassifierWrapper
@@ -309,6 +313,44 @@ class Shild(callbacks.Plugin):
                 "evidence.enableSecondaryBanEscalation"),
         )
 
+        # Telegram alerts (F17): token/chat id come from the same
+        # gitignored secrets file as the reputation keys -- never the
+        # registry. The alerter owns its own thread+event loop, so all
+        # Telegram I/O stays off both the IRC and worker threads. It is
+        # created whenever the secrets exist but only STARTED when
+        # telegram.enabled was on at load -- flipping the setting later
+        # needs @reload Shild (same capture-once convention as the other
+        # registryValue reads in this __init__).
+        self._telegram = None
+        self._joined: dict[str, list] = {}
+        self._joined_event = None
+        tg_token = secrets.get("telegram_bot_token")
+        tg_chat = secrets.get("telegram_chat_id")
+        if tg_token and tg_chat:
+            self._telegram = telegram.TelegramAlerter(
+                token=tg_token, chat_id=tg_chat,
+                on_review=self._telegram_review,
+                on_command=self._telegram_command,
+                max_per_hour=self.registryValue("telegram.maxPerHour"),
+            )
+            if self.registryValue("telegram.enabled"):
+                # /status must not read irc.state from the Telegram thread,
+                # so the main loop keeps a copy of the joined channels.
+                self._joined_event = f"shildJoined-{id(self)}"
+                self._snapshot_joined()
+                try:
+                    schedule.removeEvent(self._joined_event)
+                except KeyError:
+                    pass
+                schedule.addPeriodicEvent(self._snapshot_joined, 60,
+                                          name=self._joined_event, now=False)
+                self._telegram.start()
+        elif self.registryValue("telegram.enabled"):
+            log.warning(
+                "Shild: telegram.enabled is set but telegram_bot_token/"
+                "telegram_chat_id are missing from the secrets file -- "
+                "alerts disabled")
+
         # Scheduler events are global and survive plugin reload, so use a
         # name unique to this instance and always clear it first.
         self._reload_event_name = f"shildClassifierReload-{id(self)}"
@@ -472,6 +514,13 @@ class Shild(callbacks.Plugin):
         self._unbans.stop()
         self._worker.stop()
         self._devin_worker.stop()
+        if self._joined_event is not None:
+            try:
+                schedule.removeEvent(self._joined_event)
+            except KeyError:
+                pass
+        if self._telegram is not None:
+            self._telegram.stop()
         self.__parent.die()
 
     # ---- helpers ----
@@ -771,8 +820,11 @@ class Shild(callbacks.Plugin):
                 # status or the kill switch could have changed since the
                 # cached decision was made.
                 cached_fused, cached_evidence = cached
-                self._maybe_enforce(irc, network, channel, nick, ident, host,
-                                     cached_fused, cached_evidence)
+                enforced = self._maybe_enforce(irc, network, channel, nick, ident, host,
+                                               cached_fused, cached_evidence)
+                self._maybe_probation(irc, network, channel, event_type, nick, ident,
+                                      host, account, classifier_result, cached_fused,
+                                      cached_evidence, enforced)
                 return
             if self._decision_cache.is_in_flight(network, host):
                 # A burst of near-simultaneous events for this same
@@ -884,6 +936,8 @@ class Shild(callbacks.Plugin):
                                ollama_disabled=not ollama_enabled)
                 if evidence_enabled and ev is not None else fused_raw
             )
+            if event_type == "join":
+                fused = self._listed_rule(host, fused, ev)
             self._finish(irc, network, channel, event_type, nick, ident, host, account,
                          ctx, classifier_result, ollama_result, fused, fused_raw, latency_ms, ev)
             if event_type == "join" and not classifier_confident:
@@ -893,6 +947,13 @@ class Shild(callbacks.Plugin):
         if self.registryValue("decisionCache.enabled"):
             self._decision_cache.mark_in_flight(network, host)
         self._worker.submit(coro_factory, on_result)
+
+    def _listed_rule(self, host, fused, evidence):
+        """fusion.apply_listed_rule() behind its switch. Only changes the
+        verdict: enforcement still goes through _maybe_enforce's checks."""
+        if not self.registryValue("protection.listedHostBan") or self._is_ignored(host):
+            return fused
+        return fusion.apply_listed_rule(fused, evidence)
 
     def _spamguard_banned(self, irc, network, channel, host) -> bool:
         cb = irc.getCallback("SpamGuard")
@@ -1076,8 +1137,13 @@ class Shild(callbacks.Plugin):
                                        f"{network}/{channel}", fused),
             )
 
-        self._maybe_enforce(irc, network, channel, nick, ident, host, fused, evidence)
+        enforced = self._maybe_enforce(irc, network, channel, nick, ident, host, fused, evidence)
         self._maybe_silence(irc, network, channel, nick, ident, host, fused, evidence)
+        self._maybe_probation(irc, network, channel, event_type, nick, ident, host,
+                              account, classifier_result, fused, evidence, enforced)
+        self._maybe_alert_telegram(
+            network, channel, event_type, nick, ident, host, account,
+            classifier_result, fused, evidence, record)
 
     def _x_fallback(self, irc, channel):
         """The live UndernetX plugin instance iff X-routed enforcement
@@ -1254,6 +1320,127 @@ class Shild(callbacks.Plugin):
 
         with self._stats_lock:
             self._stats["silenced"] += 1
+
+    def _maybe_probation(self, irc, network, channel, event_type, nick, ident, host,
+                         account, classifier_result, fused, evidence, enforced) -> None:
+        """2026-12-05 (ISC-42/43): hands a JOIN Shild let in but doubted
+        to SpamGuard's probation watcher. The doubt rule itself is pure
+        (plugins/Shild/probation.py's doubted()); SpamGuard owns the
+        probation.minutes timer, the voice+/op-capability/registered/
+        ignored-host exclusions, and ALL message watching -- this side
+        only decides "was this joiner let in but doubted", and only
+        ever calls across, never enforces anything itself. A joiner
+        Shild actually banned (`enforced`) is gone already, so there is
+        nothing to watch. Degrades to a no-op when SpamGuard isn't
+        loaded, same discipline as _spamguard_banned/_x_fallback."""
+        if enforced or not probation.doubted(
+                event_type=event_type,
+                classifier_action=getattr(classifier_result, "action", None),
+                fused=fused, evidence=evidence, account=account):
+            return
+        cb = irc.getCallback("SpamGuard")
+        if cb is None:
+            return
+        try:
+            cb.probation_add(irc, network, channel, nick, ident=ident, host=host)
+        except Exception:
+            log.exception("Shild: failed to mark %s for SpamGuard probation", nick)
+
+    # ---- Telegram alerts (F17) ----
+
+    def _maybe_alert_telegram(self, network, channel, event_type, nick, ident,
+                              host, account, classifier_result, fused,
+                              evidence, record) -> None:
+        """Sends one Right/Wrong review alert for a doubtful join the bot
+        let in. "Doubtful" = the classifier's own top action was warn or
+        ban, OR the resolved address is geo-flagged proxy/hosting. Never
+        fires for trusted cloaks, services accounts, ignored hosts, a
+        degraded/unusable decision, or anything the bot banned -- and a
+        press only ever writes a review record (see _telegram_review),
+        never an enforcement action. All Telegram I/O is on the alerter's
+        own thread; this method only enqueues.
+        """
+        if (self._telegram is None
+                or not self.registryValue("telegram.enabled")
+                or event_type != "join"
+                or fused.action not in ("allow", "warn")
+                or fused.degraded or fused.label_quality != "ok"
+                or fused.source in ("trust", "ignore")
+                or account or self._is_ignored(host)):
+            return
+        if evidence is not None and (
+                evidence.trust_tier != evidence_mod.TRUST_NONE
+                or evidence.account_present):
+            return
+        classifier_flagged = (classifier_result is not None
+                              and classifier_result.action in ("warn", "ban"))
+        address_flagged = (evidence is not None
+                           and (evidence.geo_proxy or evidence.geo_hosting))
+        if not (classifier_flagged or address_flagged):
+            return
+        text = (
+            "Shild let in a doubtful join:\n"
+            f"{nick} ({ident}@{host})\n"
+            f"{network}/{channel}\n"
+            f"Decision: {telegram_commands.mark(fused.action)} "
+            f"({fused.confidence:.0%}, {fused.source})"
+        )
+        review = {
+            "target_ts": record.get("ts"),
+            "network": network, "channel": channel, "nick": nick,
+            "ident": ident, "host": host,
+            "original_fused_action": fused.action,
+        }
+        if classifier_result is not None:
+            text += (f"\nClassifier: "
+                     f"{telegram_commands.mark(classifier_result.action)} "
+                     f"({classifier_result.confidence:.0%})")
+        reason = telegram_commands.why(
+            {**record, "nick": nick, "ident": ident, "host": host,
+             "classifier": {"action": getattr(classifier_result, "action", None)}},
+            self._classifier.explain)
+        if reason:
+            text += "\n" + reason
+        text += "\n" + telegram_commands.checks(record.get("evidence"))
+        if not self._telegram.alert(review, text):
+            log.info("Shild: telegram alert not sent for %s (rate limit "
+                     "or alerter not running)", nick)
+
+    def _snapshot_joined(self) -> None:
+        self._joined = {irc.network: list(irc.state.channels)
+                        for irc in world.ircs}
+
+    def _telegram_status(self) -> dict:
+        return {
+            "uptime_secs": int(time.time() - self._started_at),
+            "channels": self._joined,
+            "kill_switch": self.registryValue("protection.killSwitch"),
+            "devin_ban": self.registryValue("devin.banEnabled"),
+            "listed_rule": self.registryValue("protection.listedHostBan"),
+            "observe_only": list(self.registryValue("protection.observeOnlyChannels")),
+        }
+
+    def _telegram_command(self, command: str, argument: str) -> str:
+        """Read-only (ISC-46/47). Runs on the Telegram thread."""
+        return telegram_commands.answer(
+            command, argument, status=self._telegram_status,
+            explain=self._classifier.explain,
+            joins=lambda: telegram_commands.joins_newest_first(
+                self.registryValue("shadowDataPath")))
+
+    def _telegram_review(self, record: dict, verdict: str, reviewer: str) -> None:
+        """Runs on the Telegram thread when the configured chat presses
+        Right/Wrong. Appends the same allow_review record shildmiss
+        writes -- a press NEVER bans, silences or ignores anyone."""
+        schema.write_jsonl_line(self.registryValue("humanReviewsPath"), {
+            "ts": time.time(), "target_ts": record.get("target_ts"),
+            "ban_id": None, "kind": "allow_review",
+            "network": record["network"], "channel": record["channel"],
+            "nick": record["nick"], "ident": record.get("ident"),
+            "host": record["host"], "verdict": verdict,
+            "original_fused_action": record.get("original_fused_action"),
+            "reviewer": reviewer, "note": "telegram button",
+        })
 
     # ---- the only command ----
 
@@ -1692,7 +1879,7 @@ class Shild(callbacks.Plugin):
                 fusion.decide_raw(classifier_result, ollama_result, thresholds,
                                    ollama_disabled=not ollama_enabled)
             )
-            _send(fused, ev)
+            _send(self._listed_rule(host, fused, ev), ev)
 
         self._worker.submit(coro_factory, on_result)
         return True
@@ -1889,6 +2076,89 @@ class Shild(callbacks.Plugin):
     shildaudit = wrap(shildaudit, ["owner", "channel"])
 
     # ---- ignore list (2026-08-10) ----
+
+    def _last_join(self, network: str, nick: str) -> Optional[dict]:
+        """The newest logged join of `nick` on `network`, looked for in
+        the last 8 MB of the shadow log (the whole file is far larger)."""
+        try:
+            with open(self.registryValue("shadowDataPath"), "rb") as handle:
+                handle.seek(max(0, handle.seek(0, 2) - 8 * 1024 * 1024))
+                lines = handle.read().splitlines()
+        except OSError:
+            return None
+        wanted = ircutils.toLower(nick)
+        for line in reversed(lines):
+            try:
+                record = json.loads(line)
+                if (record["event_type"] == "join"
+                        and record["network"] == network
+                        and ircutils.toLower(record["nick"]) == wanted):
+                    return record
+            except (ValueError, KeyError, TypeError):
+                continue
+        return None
+
+    def _ban_missed(self, irc, record: dict) -> str:
+        """Bans the join named by `shildmiss ... ban` through the usual
+        enforcement checks; returns what happened, for the reply."""
+        channel, nick, host = record["channel"], record["nick"], record["host"]
+        state = irc.state.channels.get(channel)
+        if state is None or nick not in state.users:
+            return f"not banned: {nick} is no longer in {channel}"
+        try:
+            current = ircutils.hostFromHostmask(irc.state.nickToHostmask(nick))
+        except KeyError:
+            current = None
+        if current != host:
+            return f"not banned: {nick} now has a different or unknown host"
+        if self.registryValue("protection.killSwitch"):
+            return "not banned: the kill switch is on"
+        if self._observe_only(irc.network, channel):
+            return f"not banned: {channel} is watch-only"
+        fused = fusion.FusedDecision(
+            action="ban", confidence=1.0, source="owner",
+            reason="owner: shildmiss")
+        evidence = evidence_mod.HostEvidence.from_dict(record.get("evidence") or {})
+        if self._maybe_enforce(irc, irc.network, channel, nick,
+                               record.get("ident"), host, fused, evidence):
+            return "banned now"
+        return f"not banned: no op in {channel}, or the ban failed (see the log)"
+
+    def shildmiss(self, irc, msg, args, nick, ban):
+        """<nick> [ban]
+
+        Records that Shild should have banned <nick>, using that nick's
+        newest logged join on this network. With "ban" it also bans them
+        now, if they are still there with the same host and the kill
+        switch, watch-only list and op checks allow it. Owner-only.
+        """
+        record = self._last_join(irc.network, nick)
+        if record is None:
+            irc.error(f"No recent join logged for {nick} on {irc.network}.")
+            return
+        action = (record.get("fused") or {}).get("action")
+        if action == "ban":
+            irc.error(f"Shild already decided to ban that join of {nick}.")
+            return
+        try:
+            schema.write_jsonl_line(self.registryValue("humanReviewsPath"), {
+                "ts": time.time(), "target_ts": record["ts"], "ban_id": None,
+                "kind": "allow_review", "network": record["network"],
+                "channel": record["channel"], "nick": record["nick"],
+                "ident": record.get("ident"), "host": record["host"],
+                "verdict": "ban", "original_fused_action": action,
+                "reviewer": msg.nick, "note": "shildmiss",
+            })
+        except OSError:
+            log.exception("Shild: failed to write human review")
+            irc.error("Could not save the mark; nothing was changed.")
+            return
+        done = self._ban_missed(irc, record) if ban else "nothing banned"
+        irc.reply(f"Marked {record['nick']} ({record['host']}) in "
+                  f"{record['channel']} as should-ban; the bot said {action}. "
+                  f"{done[0].upper()}{done[1:]}.")
+    shildmiss = wrap(shildmiss, [
+        "owner", "somethingWithoutSpaces", optional(("literal", ("ban",)))])
 
     def shildignore(self, irc, msg, args, target):
         """<nick or host/IP>
