@@ -363,6 +363,14 @@ def main() -> None:
     # stats (!status, !uptime, !cpu, !net, !threads, !commands, ...).
     conf.registerPlugin("Status", True)
 
+    # Network: bundled with Limnoria, unmodified. Provides `reconnect
+    # <network>` / `disconnect` / `connect` (owner-gated) -- needed
+    # 2026-11-12 when a Libera reconnect attempt hung on a silent socket for
+    # ~4 days and there was no way to kick just that network from IRC
+    # without a full process restart (which also cycles every Undernet
+    # channel).
+    conf.registerPlugin("Network", True)
+
     conf.registerPlugin("Services", True)   # bundled; NickServ/ChanServ
     conf.registerPlugin("UndernetX", True)  # vendored; plugins/UndernetX/
     conf.registerPlugin("GitHubWatch", True)

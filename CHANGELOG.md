@@ -1,3 +1,17 @@
+# Changelog
+
+## 1.15
+
+- Web panel: login page, dashboard, settings editor, audit log, action history with undo, known bad
+  hosts, evidence-gate page, change announcements and a daily IRC summary.
+- Ban reviews: `shildreview <id> <right|wrong>`, Right/Wrong buttons in the panel, a ban accuracy
+  scoreboard, and `scripts/reviews_to_training.py` to turn reviews into training rows.
+- New plugins: RaidMode (join-spike detection) and Watchdog (the bot reports its own problems).
+- SpamGuard: ignore list, observe-only channels, term preview, watch mode for hosts banned anywhere.
+- Shild: observe-only channels; pending unbans survive restarts; optional Devin second opinion
+  (advice only, off by default, sends join data to a cloud service).
+- Nick regain on every network; clearer ban messages.
+
 ## 1.14
 
 - Warn-tier silence (`protection.warnSilenceEnabled`, off by default): a `warn` verdict can quiet a

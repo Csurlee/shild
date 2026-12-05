@@ -17,6 +17,7 @@ same dict irclib.py itself populates from a real 005 line.
 """
 import supybot.conf as conf
 import supybot.ircdb as ircdb
+import supybot.ircmsgs as ircmsgs
 import supybot.ircutils as ircutils
 from supybot.test import ChannelPluginTestCase
 
@@ -713,3 +714,80 @@ class UndernetXTestCase(ChannelPluginTestCase):
         self._plugin.identified = True
         self._feed_x_notice("Sorry, You are already authenticated as shild")
         self.assertIsNotNone(self._plugin._capabilities.get("test", ircutils.toLower(self.channel)))
+
+
+class NickRegainTestCase(ChannelPluginTestCase):
+    """The bot asks for its configured nick again when it is on an
+    alternate (e.g. shild`) because its old connection still held the
+    nick after a ping timeout."""
+    plugins = ("UndernetX",)
+
+    def setUp(self):
+        super().setUp()
+        self.irc.state.supported["NETWORK"] = "UnderNet"
+        self.irc.afterConnect = True
+        self._network_nick = conf.supybot.networks.get(self.irc.network).nick
+        self._network_nick.setValue("wanted")
+        conf.supybot.plugins.UndernetX.nick.regainEnabled.setValue(True)
+        self._plugin = self.irc.getCallback("UndernetX")
+        self._drain()
+
+    def tearDown(self):
+        self._network_nick.setValue("")
+        conf.supybot.plugins.UndernetX.nick.regainEnabled.setValue(True)
+        super().tearDown()
+
+    def _drain(self):
+        out = []
+        while (m := self.irc.takeMsg()) is not None:
+            out.append(m)
+        return out
+
+    def _nicks_sent(self):
+        return [m.args[0] for m in self._drain() if m.command == "NICK"]
+
+    def _quit(self, nick):
+        self.irc.feedMsg(ircmsgs.IrcMsg(
+            prefix=f"{nick}!~u@host", command="QUIT", args=("Ping timeout",)))
+
+    def test_asks_for_nick_when_holder_quits(self):
+        self._quit("wanted")
+        self.assertEqual(self._nicks_sent(), ["wanted"])
+
+    def test_asks_for_nick_when_holder_changes_nick(self):
+        self.irc.feedMsg(ircmsgs.IrcMsg(
+            prefix="wanted!~u@host", command="NICK", args=("other",)))
+        self.assertEqual(self._nicks_sent(), ["wanted"])
+
+    def test_other_users_quitting_changes_nothing(self):
+        self._quit("someoneelse")
+        self.assertEqual(self._nicks_sent(), [])
+
+    def test_timer_tick_asks_while_on_another_nick(self):
+        self._plugin._regain_nick(self.irc, "timer", quiet=True)
+        self.assertEqual(self._nicks_sent(), ["wanted"])
+
+    def test_nothing_sent_when_already_on_the_nick(self):
+        self._network_nick.setValue(self.irc.nick)
+        self._plugin._regain_nick(self.irc, "timer", quiet=True)
+        self.assertEqual(self._nicks_sent(), [])
+
+    def test_disabled_setting_sends_nothing(self):
+        conf.supybot.plugins.UndernetX.nick.regainEnabled.setValue(False)
+        self._quit("wanted")
+        self.assertEqual(self._nicks_sent(), [])
+
+    def test_other_networks_regain_too(self):
+        # Libera (NickServ) has the same ghost-holds-the-nick problem.
+        self.irc.state.supported["NETWORK"] = "Libera.Chat"
+        self._quit("wanted")
+        self.assertEqual(self._nicks_sent(), ["wanted"])
+
+    def test_timer_is_registered_and_cancelled(self):
+        from supybot import schedule
+        self._plugin._start_nick_regain(self.irc)
+        names = list(self._plugin._nick_regain_events)
+        self.assertEqual(len(names), 1)
+        self.assertIn(names[0], schedule.schedule.events)
+        self._plugin.die()
+        self.assertNotIn(names[0], schedule.schedule.events)

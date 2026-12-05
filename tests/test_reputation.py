@@ -1,6 +1,7 @@
 import asyncio
 import time
 
+import pytest
 from plugins.Shild import reputation
 from plugins.Shild.budget import BudgetManager, ProviderLimits
 from plugins.Shild.reputation import (
@@ -1142,3 +1143,21 @@ def test_scamalytics_still_called_when_abuseipdb_never_ran(tmp_path, monkeypatch
     ev = asyncio.run(run())
     assert calls == ["203.0.113.9"]
     assert ev.abuseipdb_score is None
+
+
+@pytest.mark.parametrize("answers, expected_failed, calls", [
+    ([(False, None), (True, "127.0.0.3")], False, 2),
+    ([(False, None), (False, None)], True, 2),
+    ([(True, None)], False, 1),
+])
+def test_dronebl_retries_once_after_a_failure(monkeypatch, answers, expected_failed, calls):
+    seen = []
+
+    async def fake_query(loop, query, timeout):
+        seen.append(query)
+        return answers[len(seen) - 1]
+
+    monkeypatch.setattr(reputation, "_dnsbl_query", fake_query)
+    _, failed = asyncio.run(reputation._check_dronebl(None, "192.0.2.1", 2.0))
+    assert failed is expected_failed
+    assert len(seen) == calls

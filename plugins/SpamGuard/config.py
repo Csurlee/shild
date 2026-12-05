@@ -113,6 +113,13 @@ conf.registerGlobalValue(
 )
 
 conf.registerGlobalValue(
+    SpamGuard, "pendingUnbansPath",
+    registry.String("data/spamguard_pending_unbans.json", _(
+        """File holding the temporary bans whose unban is still due, so
+        they are lifted even after a restart. Relative to the bot's working
+        directory (runtime/).""")),
+)
+conf.registerGlobalValue(
     SpamGuard, "hostBansPath",
     registry.String("data/spamguard_host_bans.json", _(
         """Path to the persisted host/IP ban history (hostbans.py) --
@@ -133,7 +140,7 @@ conf.registerGlobalValue(
         """Master arm switch (2026-08-22) for automatically re-banning a
         host that's already in the persisted host-ban history
         (hostBansPath) the moment it rejoins under ANY nick/ident/
-        realname, using the exact original kick message -- rather than
+        realname, naming the earlier term and its id -- rather than
         needing a fresh term match every time. Default False, off until
         deliberately armed: recording into the store is always on and
         harmless (watch it fill in via `spamguardhostbans` first), but
@@ -143,6 +150,16 @@ conf.registerGlobalValue(
         for a rejoining identity whose ident is ALSO unverified (leading
         `~`) -- see enforcement.py's ban_mask() docstring; a rejoin with
         a real ident server is left alone entirely, by design.""")),
+)
+conf.registerGlobalValue(
+    SpamGuard, "hostBanWatchEnabled",
+    registry.Boolean(True, _(
+        """When a host that is already in the persisted host-ban history
+        (hostBansPath, shared by every network) joins ANY watched channel,
+        log it (outcome "host-watch") and relay one line saying where and why
+        it was banned before. Observation only: it never kicks or bans, and
+        the normal checks still run. Skipped when hostBanAutoRebanEnabled
+        already re-bans the host. Respects hostBanRetentionDays.""")),
 )
 conf.registerGlobalValue(
     SpamGuard, "hostBanRetentionDays",
@@ -233,6 +250,25 @@ conf.registerGlobalValue(
         can happen. Matching/logging/relay above is entirely unaffected
         either way. Independent of Shild's own protection.killSwitch --
         flipping one does not arm the other.""")),
+)
+conf.registerGlobalValue(
+    SpamGuard.protection, "observeOnlyChannels",
+    registry.SpaceSeparatedListOfStrings([], _(
+        """Channels, written network/#channel, where SpamGuard matches,
+        logs and relays but never kicks or bans, whatever the kill switch
+        says. A global list so it cannot be dropped from the config the way
+        an unread per-channel value can. Independent of Shild's own
+        protection.observeOnlyChannels.""")),
+)
+conf.registerGlobalValue(
+    SpamGuard.protection, "ignoreHosts",
+    registry.SpaceSeparatedListOfStrings([], _(
+        """Hosts or IPs SpamGuard never acts on: a match from one is
+        logged (outcome "ignored-host") but never kicked or banned, and
+        never relayed. Exact, case-insensitive host match. Independent of
+        Shild's own ignoreList; the web panel's Controls page can add a
+        host to either list or both. Manage live from that page or via
+        @config.""")),
 )
 conf.registerGlobalValue(
     SpamGuard.protection, "banDurationSecs",

@@ -88,19 +88,19 @@ def test_same_key_same_scope_matches_across_instances():
 
 # --- check_origin ---------------------------------------------------------
 
-ALLOWED = ["10.0.0.1:8080", "127.0.0.1:8080"]
+ALLOWED = ["192.168.1.10:8080", "127.0.0.1:8080"]
 
 
 def test_origin_exact_match_ok():
-    assert check_origin("http://10.0.0.1:8080", None, ALLOWED) == OriginResult.OK
+    assert check_origin("http://192.168.1.10:8080", None, ALLOWED) == OriginResult.OK
 
 
 def test_origin_port_mismatch_rejected():
-    assert check_origin("http://10.0.0.1:9999", None, ALLOWED) == OriginResult.MISMATCH
+    assert check_origin("http://192.168.1.10:9999", None, ALLOWED) == OriginResult.MISMATCH
 
 
 def test_origin_scheme_mismatch_rejected():
-    assert check_origin("https://10.0.0.1:8080", None, ALLOWED) == OriginResult.MISMATCH
+    assert check_origin("https://192.168.1.10:8080", None, ALLOWED) == OriginResult.MISMATCH
 
 
 def test_origin_null_rejected():
@@ -108,7 +108,7 @@ def test_origin_null_rejected():
 
 
 def test_origin_case_insensitive():
-    assert check_origin("HTTP://10.0.0.1:8080", None, ALLOWED) == OriginResult.OK
+    assert check_origin("HTTP://192.168.1.10:8080", None, ALLOWED) == OriginResult.OK
 
 
 def test_both_absent_is_missing():
@@ -116,7 +116,7 @@ def test_both_absent_is_missing():
 
 
 def test_referer_fallback_with_path_ok():
-    assert check_origin(None, "http://10.0.0.1:8080/panel/controls", ALLOWED) == OriginResult.OK
+    assert check_origin(None, "http://192.168.1.10:8080/panel/controls", ALLOWED) == OriginResult.OK
 
 
 def test_referer_wrong_host_rejected():
@@ -131,5 +131,5 @@ def test_origin_present_wins_over_referer_even_when_referer_would_match():
     # Origin, once present at all, is authoritative -- a mismatched
     # Origin is never rescued by a matching Referer.
     result = check_origin(
-        "http://evil.example", "http://10.0.0.1:8080/panel/controls", ALLOWED)
+        "http://evil.example", "http://192.168.1.10:8080/panel/controls", ALLOWED)
     assert result == OriginResult.MISMATCH

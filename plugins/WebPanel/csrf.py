@@ -5,10 +5,11 @@ import -- unit-testable with plain pytest, no IRC harness needed.
 plugins/WebPanel/http.py's doPost for how these compose into one gate):
 
 1. **Origin/Referer verification is the PRIMARY defense.** The actual
-   attack this defends against: an admin's browser has cached Basic-Auth
-   credentials for this panel; they visit an unrelated page that
+   attack this defends against: an admin's browser holds a login session
+   for this panel; they visit an unrelated page that
    auto-submits a hidden form POSTing to a panel write route. The
-   browser attaches the cached credentials automatically -- the
+   browser may attach the session cookie automatically (SameSite=Strict
+   treats another port on the same host as same-site) -- the
    allowedHosts Host-header check (http.py's DNS-rebinding defense)
    contributes NOTHING here, since the attacker's form targets the
    panel's own real, correct Host. `check_origin()` rejects that: modern
@@ -21,7 +22,7 @@ plugins/WebPanel/http.py's doPost for how these compose into one gate):
 
 2. **The signed token is SECONDARY, defense-in-depth, not the load-
    bearing layer.** `TokenSigner` is a session-free, storage-free HMAC
-   token (mirrors auth.py's `CredentialCache` -- a random per-process
+   token (a random per-process
    `os.urandom(32)` key, no server-side per-token state) embedded as a
    hidden field in every rendered write form and checked on submit. It
    converts "we depend on every current and future browser correctly
@@ -29,14 +30,14 @@ plugins/WebPanel/http.py's doPost for how these compose into one gate):
    must hold" -- genuinely useful, but be honest about what it does NOT
    buy: there is no TLS anywhere in Limnoria's httpserver (see auth.py's
    own module docstring), so a LAN eavesdropper reads this token straight
-   out of a GET response exactly as easily as they'd read the Basic-Auth
-   credentials themselves. Neither CSRF layer defends against that
+   out of a GET response exactly as easily as they'd read the password
+   or session cookie. Neither CSRF layer defends against that
    adversary -- only against a hostile THIRD-PARTY PAGE the admin's
-   browser happens to visit while credentials are cached.
+   browser happens to visit while logged in.
 
-Because there's no session, the token isn't tied to "this specific admin's
-login" -- it only proves "this form was rendered by THIS PROCESS recently
-enough to still be in the current or previous time bucket", combined with
+The token isn't tied to a login session -- it only proves "this form was
+rendered by THIS PROCESS recently enough to still be in the current or
+previous time bucket", combined with
 same-origin-policy already preventing a hostile page from reading the
 token out of a GET response it can't see the body of. That's sufficient
 for what this buys: proof the write request originated from a page this

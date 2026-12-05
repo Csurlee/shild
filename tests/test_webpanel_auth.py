@@ -2,18 +2,14 @@
 in the WebPanel plan: this is the module a login bypass or a serial-
 server denial-of-service would live in if either exists.
 """
-import base64
-
 import pytest
 
 from plugins.WebPanel.auth import (
     AuthResult,
-    CredentialCache,
     LockoutTracker,
     PanelCredentials,
-    check_request,
+    check_login,
     hash_password,
-    parse_basic_auth,
     verify_password,
 )
 
@@ -79,55 +75,6 @@ def test_verify_never_raises_on_garbage():
             pytest.fail(f"verify_password raised on {garbage!r}: {e}")
 
 
-# ---- Basic-Auth header parsing ----
-
-def _basic(username: str, password: str) -> str:
-    raw = f"{username}:{password}".encode("utf-8")
-    return "Basic " + base64.b64encode(raw).decode("ascii")
-
-
-def test_parse_basic_auth_valid():
-    assert parse_basic_auth(_basic("alice", "hunter2")) == ("alice", "hunter2")
-
-
-def test_parse_basic_auth_missing_header():
-    assert parse_basic_auth(None) is None
-
-
-def test_parse_basic_auth_wrong_scheme():
-    payload = base64.b64encode(b"alice:hunter2").decode("ascii")
-    assert parse_basic_auth(f"Bearer {payload}") is None
-
-
-def test_parse_basic_auth_non_base64():
-    assert parse_basic_auth("Basic not*valid*base64!!!") is None
-
-
-def test_parse_basic_auth_non_utf8():
-    # Valid base64, but decodes to bytes that aren't valid UTF-8.
-    payload = base64.b64encode(b"\xff\xfe\xfd").decode("ascii")
-    assert parse_basic_auth(f"Basic {payload}") is None
-
-
-def test_parse_basic_auth_no_colon():
-    payload = base64.b64encode(b"nocolonhere").decode("ascii")
-    assert parse_basic_auth(f"Basic {payload}") is None
-
-
-def test_parse_basic_auth_password_containing_colon():
-    # Must split on the FIRST colon only.
-    assert parse_basic_auth(_basic("alice", "pa:ss:word")) == ("alice", "pa:ss:word")
-
-
-def test_parse_basic_auth_empty_username():
-    assert parse_basic_auth(_basic("", "hunter2")) == ("", "hunter2")
-
-
-def test_parse_basic_auth_oversized_header():
-    huge = "Basic " + "A" * 5000
-    assert parse_basic_auth(huge) is None
-
-
 # ---- lockout ----
 
 def test_lockout_locks_after_max_failures():
@@ -183,126 +130,52 @@ def test_lockout_scoped_per_ip():
     assert not lt.is_locked("2.2.2.2", 1000.0)
 
 
-# ---- credential cache ----
-
-def test_credential_cache_hit_and_expiry():
-    cache = CredentialCache(ttl_secs=10)
-    now = 1000.0
-    assert not cache.check("alice", "hunter2", now)
-    cache.remember("alice", "hunter2", now)
-    assert cache.check("alice", "hunter2", now + 5)
-    assert not cache.check("alice", "hunter2", now + 11)
-
-
-def test_credential_cache_disabled_when_ttl_zero():
-    cache = CredentialCache(ttl_secs=0)
-    cache.remember("alice", "hunter2", 1000.0)
-    assert not cache.check("alice", "hunter2", 1000.0)
-
-
-def test_credential_cache_wrong_password_is_a_miss():
-    cache = CredentialCache(ttl_secs=10)
-    cache.remember("alice", "hunter2", 1000.0)
-    assert not cache.check("alice", "wrong", 1000.0)
-
-
-def test_credential_cache_bounded_size():
-    cache = CredentialCache(ttl_secs=10, max_entries=16)
-    for i in range(100):
-        cache.remember(f"user{i}", "pw", 1000.0 + i)
-    assert len(cache._entries) <= 16
-
-
-# ---- check_request: the full per-request decision, incl. the DoS-prevention guarantee ----
+# ---- check_login: the decision for one login attempt ----
 
 CREDS = PanelCredentials(username="csurlee", password_hash=hash_password("realpass", iterations=100))
 
 
-def _fresh():
-    return CredentialCache(ttl_secs=300), LockoutTracker(max_failures=5, lockout_secs=60)
+def _lockout():
+    return LockoutTracker(max_failures=5, lockout_secs=60)
 
 
-def test_check_request_not_configured():
-    cache, lockout = _fresh()
-    assert check_request(None, _basic("csurlee", "realpass"), "1.2.3.4", cache, lockout) \
-        == AuthResult.NOT_CONFIGURED
+def _try(username, password, lockout, creds=CREDS):
+    return check_login(creds, username, password, "1.2.3.4", lockout, now=1000.0)
 
 
-def test_check_request_missing_header_is_unauthorized_not_locked_out():
-    cache, lockout = _fresh()
-    result = check_request(CREDS, None, "1.2.3.4", cache, lockout, now=1000.0)
-    assert result == AuthResult.UNAUTHORIZED
-    # A bare browser-first-request with no credential must NOT count
-    # toward lockout -- otherwise every legitimate first visit would
-    # burn an attempt.
-    assert not lockout.is_locked("1.2.3.4", 1000.0)
+def test_check_login_not_configured():
+    assert _try("csurlee", "realpass", _lockout(), creds=None) == AuthResult.NOT_CONFIGURED
 
 
-def test_check_request_correct_credentials():
-    cache, lockout = _fresh()
-    result = check_request(
-        CREDS, _basic("csurlee", "realpass"), "1.2.3.4", cache, lockout, now=1000.0)
-    assert result == AuthResult.OK
+def test_check_login_correct_credentials():
+    assert _try("csurlee", "realpass", _lockout()) == AuthResult.OK
 
 
-def test_check_request_wrong_password_counts_as_failure():
-    cache, lockout = _fresh()
-    check_request(CREDS, _basic("csurlee", "wrong"), "1.2.3.4", cache, lockout, now=1000.0)
+@pytest.mark.parametrize("username,password", [
+    ("csurlee", "wrong"), ("nosuchuser", "realpass"), ("", ""),
+    ("csürlee", "realpass"), ("csurlee", "x" * 5000), ("x" * 5000, "realpass"),
+])
+def test_check_login_rejects_and_counts(username, password):
+    lockout = _lockout()
+    assert _try(username, password, lockout) == AuthResult.UNAUTHORIZED
     assert lockout._state["1.2.3.4"][0] == 1
 
 
-def test_check_request_locks_out_after_repeated_failures():
-    cache, lockout = _fresh()
+def test_check_login_non_ascii_and_long_credentials():
+    for user, password in (("jürgen", "pässwörd 密码:€"), ("a", "p" * 3000)):
+        creds = PanelCredentials(user, hash_password(password, iterations=100))
+        assert _try(user, password, _lockout(), creds=creds) == AuthResult.OK
+
+
+def test_check_login_locks_out_even_the_right_password():
+    lockout = _lockout()
     for _ in range(5):
-        result = check_request(
-            CREDS, _basic("csurlee", "wrong"), "1.2.3.4", cache, lockout, now=1000.0)
-    assert result == AuthResult.UNAUTHORIZED
-    result = check_request(
-        CREDS, _basic("csurlee", "wrong"), "1.2.3.4", cache, lockout, now=1000.0)
-    assert result == AuthResult.LOCKED
+        assert _try("csurlee", "wrong", lockout) == AuthResult.UNAUTHORIZED
+    assert _try("csurlee", "realpass", lockout) == AuthResult.LOCKED
 
 
-def test_check_request_unknown_username_is_unauthorized():
-    cache, lockout = _fresh()
-    result = check_request(
-        CREDS, _basic("nosuchuser", "whatever"), "1.2.3.4", cache, lockout, now=1000.0)
-    assert result == AuthResult.UNAUTHORIZED
-
-
-def test_check_request_credential_cache_avoids_rehashing():
-    """This is the test that stops the serial-server DoS regressing: a
-    verified credential must be served from the cache on subsequent
-    requests without invoking the (deliberately slow) KDF again."""
-    calls = {"n": 0}
-
-    class CountingCache(CredentialCache):
-        def check(self, username, password, now):
-            hit = super().check(username, password, now)
-            if not hit:
-                calls["n"] += 1  # a miss means verify_password will run the real KDF
-            return hit
-
-    cache = CountingCache(ttl_secs=300)
-    lockout = LockoutTracker(max_failures=1000, lockout_secs=60)
-
-    for i in range(100):
-        result = check_request(
-            CREDS, _basic("csurlee", "realpass"), "1.2.3.4", cache, lockout,
-            now=1000.0 + i * 0.01)
-        assert result == AuthResult.OK
-
-    # Only the very first request should have been a cache miss (i.e.
-    # actually run the KDF); the other 99 must be served from cache.
-    assert calls["n"] == 1
-
-
-def test_check_request_unknown_username_still_does_dummy_kdf_work():
-    # Not a call-count assertion (that's covered above) -- this just
-    # proves an unknown username doesn't short-circuit before verify_password
-    # would run, by checking it doesn't raise and returns UNAUTHORIZED
-    # consistently across repeated calls (i.e. no crash from the dummy-hash path).
-    cache, lockout = _fresh()
-    for _ in range(5):
-        assert check_request(
-            CREDS, _basic("ghost", "irrelevant"), "9.9.9.9", cache, lockout, now=2000.0,
-        ) == AuthResult.UNAUTHORIZED
+def test_check_login_success_resets_failures():
+    lockout = _lockout()
+    _try("csurlee", "wrong", lockout)
+    _try("csurlee", "realpass", lockout)
+    assert "1.2.3.4" not in lockout._state

@@ -4,8 +4,8 @@ time a real, host-based enforcement fires (never ident- or nick-field
 matches, which already target something narrower and more durable than
 a host -- see plugin.py's `_enforce`), so a rejoin from that same host
 days or weeks later, after the original temporary MODE+b has long since
-auto-expired, can be recognized and re-enforced on sight, reusing the
-EXACT original kick message rather than recomputing a new one.
+auto-expired, can be recognized and re-enforced on sight. The stored
+term and id go into the reban's "repeat ban" message.
 
 Pure: no supybot import, no I/O beyond its own JSON file -- same
 convention as terms.py, independently pytest-testable. Not safe for
@@ -31,6 +31,11 @@ class HostBanRecord:
     first_seen_at: float
     last_seen_at: float
     hit_count: int
+    # Where the FIRST conviction happened (2026-12-04), so a later sighting
+    # elsewhere can say "banned before in libera/#chan". Empty for records
+    # written before this existed.
+    network: str = ""
+    channel: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -46,6 +51,8 @@ class HostBanRecord:
             first_seen_at=float(d.get("first_seen_at", 0.0)),
             last_seen_at=float(d.get("last_seen_at", 0.0)),
             hit_count=int(d.get("hit_count", 1)),
+            network=str(d.get("network", "")),
+            channel=str(d.get("channel", "")),
         )
 
 
@@ -100,32 +107,35 @@ class HostBanStore:
         return r
 
     def record(self, host: str, kick_reason: str, term_id: int, term_text: str,
-               field: str, *, now: float) -> HostBanRecord:
+               field: str, *, now: float, network: str = "",
+               channel: str = "") -> HostBanRecord:
         """A FRESH match (content/realname/pattern/black/a heuristic) on
         this host -- never called for a host_history-triggered reban
         itself (see touch() below). First sighting sets every field;
         a later fresh sighting of the SAME host only refreshes
         last_seen_at/hit_count -- kick_reason/term_id/term_text/field
-        stay pinned to whatever the FIRST real match recorded, since
-        that's the message a future reban is meant to reuse verbatim.
+        stay pinned to whatever the FIRST real match recorded.
         """
         existing = self._records.get(host)
         if existing is None:
             r = HostBanRecord(host=host, kick_reason=kick_reason, term_id=term_id,
                                term_text=term_text, field=field,
-                               first_seen_at=now, last_seen_at=now, hit_count=1)
+                               first_seen_at=now, last_seen_at=now, hit_count=1,
+                               network=network, channel=channel)
         else:
             r = HostBanRecord(host=host, kick_reason=existing.kick_reason,
                                term_id=existing.term_id, term_text=existing.term_text,
                                field=existing.field, first_seen_at=existing.first_seen_at,
-                               last_seen_at=now, hit_count=existing.hit_count + 1)
+                               last_seen_at=now, hit_count=existing.hit_count + 1,
+                               network=existing.network or network,
+                               channel=existing.channel or channel)
         self._records[host] = r
         self._save()
         return r
 
     def touch(self, host: str, *, now: float) -> None:
         """A host_history-triggered REBAN itself -- there's nothing new
-        to say (the stored kick_reason is being reused verbatim), so
+        to record about the original conviction, so
         only the retention clock and hit_count move. A no-op, not an
         error, if the record was somehow removed between the get() that
         triggered this reban and this call (e.g. a concurrent manual

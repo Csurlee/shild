@@ -300,7 +300,12 @@ async def _resolve_ip(loop, host: str, timeout: float) -> Optional[str]:
 
 
 async def _check_dronebl(loop, ip: str, timeout: float) -> tuple[Optional[str], bool]:
-    ok, hit = await _dnsbl_query(loop, f"{_reverse_ipv4(ip)}.{DRONEBL_ZONE}", timeout)
+    query = f"{_reverse_ipv4(ip)}.{DRONEBL_ZONE}"
+    ok, hit = await _dnsbl_query(loop, query, timeout)
+    if not ok:
+        # DroneBL is the slowest of these zones and a listing is hard
+        # evidence; by a second try the resolver often has the answer.
+        ok, hit = await _dnsbl_query(loop, query, timeout)
     if not ok:
         return None, True
     if not hit:

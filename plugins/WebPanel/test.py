@@ -14,6 +14,7 @@ from __future__ import annotations
 import html
 import io
 import json
+import os
 import re
 import tempfile
 import time
@@ -85,20 +86,24 @@ class _AddressedTestRequestHandler(TestRequestHandler):
         super().__init__(rfile, wfile)
 
 
-def _basic_auth_header(username: str, password: str) -> str:
-    import base64
-    raw = f"{username}:{password}".encode("utf-8")
-    return "Basic " + base64.b64encode(raw).decode("ascii")
-
-
 def _raw(method: str, url: str, headers: dict | None = None, body: bytes = b"",
          client_address=("127.0.0.1", 12345)):
     """The shared core both _raw_request and _raw_post_request (below)
     build on -- builds a raw HTTP/1.0 request directly (headers +
     optional body) and drives it through TestRequestHandler, since
     supybot.test.HTTPPluginTestCase.request() has no way to attach
-    custom headers (Authorization, Host) OR a body at all. Returns
+    custom headers (Cookie, Host) OR a body at all. Returns
     (status, body_bytes)."""
+    status, body_out, _headers = _exchange(
+        method, url, headers=headers, body=body, client_address=client_address)
+    return status, body_out
+
+
+def _exchange(method: str, url: str, headers: dict | None = None, body: bytes = b"",
+              client_address=("127.0.0.1", 12345)):
+    """_raw plus the response headers. TestRequestHandler replaces
+    end_headers, so send_header's lines are never flushed and are still in
+    the handler's own buffer."""
     headers = headers or {}
     lines = [f"{method} {url} HTTP/1.0"]
     for name, value in headers.items():
@@ -109,7 +114,12 @@ def _raw(method: str, url: str, headers: dict | None = None, body: bytes = b"",
     wfile = io.BytesIO()
     handler = _AddressedTestRequestHandler(rfile, wfile, client_address=client_address)
     wfile.seek(0)
-    return handler._response, wfile.read()
+    sent = {}
+    for line in getattr(handler, "_headers_buffer", []):
+        name, sep, value = line.decode("latin-1").strip().partition(": ")
+        if sep:
+            sent[name] = value
+    return handler._response, wfile.read(), sent
 
 
 def _raw_request(method: str, url: str, headers: dict | None = None,
@@ -153,16 +163,75 @@ def _extract_csrf_token(body: bytes) -> str:
     csrf.TokenSigner.verify actually agree with each other, not just
     individually. Un-escapes the HTML entity encoding render.escape()
     applies (harmless for the token's own alphanumeric+dot shape today,
-    but correct regardless)."""
+    but correct regardless).
+
+    The header's Log out form is skipped: it has a token of its own scope
+    on every page (see _extract_logout_token)."""
+    body = _LOGOUT_FORM_RE.sub(b"", body)
     m = _CSRF_TOKEN_RE.search(body)
     assert m is not None, f"no CSRF token found in response body: {body[:500]!r}"
     return html.unescape(m.group(1).decode("utf-8"))
 
 
+_LOGOUT_FORM_RE = re.compile(rb'<form class="logout".*?</form>', re.DOTALL)
+
+
+def _extract_logout_token(body: bytes) -> str:
+    form = _LOGOUT_FORM_RE.search(body)
+    assert form is not None, "no Log out form on this page"
+    return html.unescape(_CSRF_TOKEN_RE.search(form.group(0)).group(1).decode("utf-8"))
+
+
 DEFAULT_HEADERS = {"Host": "127.0.0.1:8080"}
+ORIGIN_HEADERS = dict(DEFAULT_HEADERS, Origin="http://127.0.0.1:8080")
 
 
-class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
+def _login(username: str = TEST_USER, password: str = TEST_PASS,
+           headers: dict | None = None, token: str | None = None,
+           client_address=("127.0.0.1", 12345)):
+    """The real login round trip: GET the form, POST it back.
+    Returns (status, body, response_headers)."""
+    if token is None:
+        _status, page = _raw("GET", "/panel/login", DEFAULT_HEADERS,
+                             client_address=client_address)
+        token = _extract_csrf_token(page)
+    body = urllib.parse.urlencode(
+        {"username": username, "password": password, "csrf": token}).encode()
+    headers = dict(ORIGIN_HEADERS if headers is None else headers)
+    headers["Content-Type"] = "application/x-www-form-urlencoded"
+    headers["Content-Length"] = str(len(body))
+    return _exchange("POST", "/panel/login", headers=headers, body=body,
+                     client_address=client_address)
+
+
+def _cookie_of(sent: dict) -> str:
+    """'name=token' out of a Set-Cookie response header."""
+    return sent["Set-Cookie"].split(";")[0]
+
+
+class _LoggedIn:
+    """Logs in once per test, on first use. Also keeps the audit log, which
+    every login writes to, inside the test's own tmpdir."""
+
+    def _isolate_audit(self):
+        self._orig_audit = conf.supybot.plugins.WebPanel.auditPath()
+        conf.supybot.plugins.WebPanel.auditPath.setValue(
+            str(Path(self._tmpdir) / "default_audit.jsonl"))
+
+    def _restore_audit(self):
+        conf.supybot.plugins.WebPanel.auditPath.setValue(self._orig_audit)
+
+    def _auth_headers(self, extra=None):
+        if getattr(self, "_cookie", None) is None:
+            status, _body, sent = _login()
+            self.assertEqual(status, 303)
+            self._cookie = _cookie_of(sent)
+        headers = dict(DEFAULT_HEADERS, Cookie=self._cookie)
+        headers.update(extra or {})
+        return headers
+
+
+class WebPanelHTTPTestCase(_LoggedIn, ChannelHTTPPluginTestCase):
     plugins = ("WebPanel",)
     config = {
         "servers.http.keepAlive": True,
@@ -223,6 +292,7 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
         conf.supybot.plugins.Shild.shadowDataPath.setValue(
             str(Path(self._tmpdir) / "data" / "shadow_decisions.jsonl"))
 
+        self._isolate_audit()
         super(ChannelHTTPPluginTestCase, self).setUp()
         httpserver.startServer()
 
@@ -238,6 +308,7 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
         conf.supybot.plugins.WebPanel.shadowDataPath.setValue("")
         conf.supybot.plugins.Shild.shadowDataPath.setValue(
             self._orig_shild_shadow_data_path)
+        self._restore_audit()
         super(ChannelHTTPPluginTestCase, self).tearDown()
 
     # ---- hook/unhook via the enable toggle ----
@@ -254,9 +325,8 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
 
         self.assertNotError("config plugins.WebPanel.enable True")
         status, _ = _raw_request("GET", "/panel/health", DEFAULT_HEADERS)
-        # Hooked now -- auth gate kicks in (no credentials sent), proving
-        # both that hooking worked AND that auth isn't bypassable.
-        self.assertEqual(status, 401)
+        # Hooked now -- the session gate redirects to the login page.
+        self.assertEqual(status, 303)
 
         self.assertNotError("config plugins.WebPanel.enable False")
         status, _ = _raw_request("GET", "/panel/health", DEFAULT_HEADERS)
@@ -264,54 +334,186 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
 
     # ---- auth gate ----
 
-    def test_missing_credentials_401_with_challenge(self):
+    def test_no_session_redirects_to_login(self):
         self.assertNotError("config plugins.WebPanel.enable True")
-        status, body = _raw_request("GET", "/panel/health", DEFAULT_HEADERS)
-        self.assertEqual(status, 401)
+        basic = "Basic dGVzdHVzZXI6dGVzdHBhc3M="  # the old header login
+        for path in ("/panel", "/panel/", "/panel/health", "/panel/logs",
+                     "/panel/log/libera/%23windrop", "/panel/report",
+                     "/panel/scans", "/panel/history", "/panel/audit",
+                     "/panel/stats", "/panel/gate", "/panel/commands",
+                     "/panel/controls", "/panel/controls/terms",
+                     "/panel/controls/hostbans", "/panel/settings",
+                     "/panel/live", "/panel/live/decisions", "/panel/nosuch"):
+            for headers in (DEFAULT_HEADERS,
+                            dict(DEFAULT_HEADERS, Authorization=basic),
+                            dict(DEFAULT_HEADERS, Cookie="shildpanel=made-up")):
+                status, body, sent = _exchange("GET", path, headers)
+                self.assertEqual(status, 303, path)
+                self.assertEqual(sent["Location"], "/panel/login", path)
+                self.assertNotIn(b"line one", body)
 
-    def test_wrong_password_401(self):
+    def test_login_page_and_style_need_no_session(self):
         self.assertNotError("config plugins.WebPanel.enable True")
-        headers = dict(DEFAULT_HEADERS,
-                       Authorization=_basic_auth_header(TEST_USER, "wrongpass"))
-        status, _ = _raw_request("GET", "/panel/health", headers)
-        self.assertEqual(status, 401)
-
-    def test_correct_credentials_200(self):
-        self.assertNotError("config plugins.WebPanel.enable True")
-        headers = dict(DEFAULT_HEADERS,
-                       Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
-        status, body = _raw_request("GET", "/panel/health", headers)
+        status, body = _raw_request("GET", "/panel/login", DEFAULT_HEADERS)
         self.assertEqual(status, 200)
-        self.assertEqual(body.strip(), b"ok")
+        self.assertIn(b'action="/panel/login"', body)
+        self.assertIn(b'type="password"', body)
+        self.assertNotIn(b"/panel/logout", body)
+        self.assertNotIn(b"<script", body)
+        self.assertNotIn(b"style=", body)
+        status, body = _raw_request("GET", "/panel/style.css", DEFAULT_HEADERS)
+        self.assertEqual(status, 200)
+        self.assertIn(b"form.logout", body)
+        status, _ = _raw_request("GET", "/panel/login", {"Host": "evil.example.com"})
+        self.assertEqual(status, 400)
+
+    def test_login_sets_a_fresh_protected_cookie(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        status, _body, sent = _login()
+        self.assertEqual(status, 303)
+        self.assertEqual(sent["Location"], "/panel/")
+        for attr in ("HttpOnly", "SameSite=Strict", "Path=/panel"):
+            self.assertIn(attr, sent["Set-Cookie"])
+        self.assertNotIn("Secure", sent["Set-Cookie"])
+        first = _cookie_of(sent)
+        # Logging in again with a cookie: a new token, and the old one dies.
+        status, _body, sent = _login(headers=dict(ORIGIN_HEADERS, Cookie=first))
+        second = _cookie_of(sent)
+        self.assertNotEqual(first, second)
+        status, _ = _raw_request(
+            "GET", "/panel/health", dict(DEFAULT_HEADERS, Cookie=first))
+        self.assertEqual(status, 303)
+        status, body = _raw_request(
+            "GET", "/panel/health", dict(DEFAULT_HEADERS, Cookie=second))
+        self.assertEqual((status, body.strip()), (200, b"ok"))
+
+    def test_every_page_has_a_logout_button(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        for path in ("/panel/", "/panel/logs", "/panel/audit", "/panel/controls",
+                     "/panel/settings", "/panel/live/decisions"):
+            status, body = _raw_request("GET", path, self._auth_headers())
+            self.assertEqual(status, 200, path)
+            self.assertEqual(body.count(b'action="/panel/logout"'), 1, path)
+
+    def test_logout_ends_the_session_on_the_server(self):
+        # writeEnabled is off in this class: logout must work anyway.
+        self.assertNotError("config plugins.WebPanel.enable True")
+        headers = self._auth_headers({"Origin": "http://127.0.0.1:8080"})
+        _status, page = _raw_request("GET", "/panel/", headers)
+        token = _extract_logout_token(page)
+
+        # Cross-site and forged attempts leave the session alone.
+        status, _ = _raw_post_request(
+            "/panel/logout", form={"csrf": token},
+            headers=self._auth_headers({"Origin": "http://evil.example"}))
+        self.assertEqual(status, 403)
+        status, _ = _raw_post_request(
+            "/panel/logout", form={"csrf": token}, headers=self._auth_headers())
+        self.assertEqual(status, 403)
+        status, _ = _raw_post_request(
+            "/panel/logout", form={"csrf": "garbage"}, headers=headers)
+        self.assertEqual(status, 303)
+        status, _ = _raw_request("GET", "/panel/health", headers)
+        self.assertEqual(status, 200)
+
+        body = urllib.parse.urlencode({"csrf": token}).encode()
+        status, _body, sent = _exchange("POST", "/panel/logout", headers=dict(
+            headers, **{"Content-Type": "application/x-www-form-urlencoded",
+                        "Content-Length": str(len(body))}), body=body)
+        self.assertEqual((status, sent["Location"]), (303, "/panel/login"))
+        self.assertIn("Max-Age=0", sent["Set-Cookie"])
+        # The same cookie, replayed, is dead.
+        status, _ = _raw_request("GET", "/panel/health", headers)
+        self.assertEqual(status, 303)
+
+    def test_login_refuses_cross_site_and_forged_forms(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        for headers, token, expected in (
+                (dict(DEFAULT_HEADERS, Origin="http://evil.example"), None, 403),
+                (DEFAULT_HEADERS, None, 403),
+                (dict(ORIGIN_HEADERS, Host="evil.example.com"), None, 400),
+                (ORIGIN_HEADERS, "garbage", 303)):
+            status, _body, sent = _login(headers=headers, token=token)
+            self.assertEqual(status, expected)
+            self.assertNotIn("Set-Cookie", sent)
+        status, _ = _raw_post_request(
+            "/panel/login", body=b"{}", content_type="application/json",
+            headers=ORIGIN_HEADERS)
+        self.assertEqual(status, 415)
+
+    def test_wrong_password_or_user_401_without_cookie(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        for user, password in ((TEST_USER, "wrongpass"), ("ghost", TEST_PASS),
+                               (TEST_USER, "")):
+            status, body, sent = _login(user, password)
+            self.assertEqual(status, 401)
+            self.assertNotIn("Set-Cookie", sent)
+            self.assertIn(b"Wrong user name or password.", body)
 
     def test_lockout_after_repeated_failures(self):
         self.assertNotError("config plugins.WebPanel.enable True")
-        headers = dict(DEFAULT_HEADERS,
-                       Authorization=_basic_auth_header(TEST_USER, "wrongpass"))
         # maxAuthFailures is 3 (see class config above).
         for _ in range(3):
-            status, _ = _raw_request("GET", "/panel/health", headers)
+            status, _body, _sent = _login(password="wrongpass")
             self.assertEqual(status, 401)
-        status, _ = _raw_request("GET", "/panel/health", headers)
-        self.assertEqual(status, 429)
         # Even the CORRECT password is rejected while locked out.
-        good = dict(DEFAULT_HEADERS,
-                    Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
-        status, _ = _raw_request("GET", "/panel/health", good)
+        status, _body, sent = _login()
         self.assertEqual(status, 429)
+        self.assertIn("Retry-After", sent)
+        self.assertNotIn("Set-Cookie", sent)
+
+    def test_non_ascii_password_logs_in(self):
+        password = "pässwörd €&=+ 密码"
+        path = Path(self._tmpdir) / "secrets_utf8.json"
+        path.write_text(json.dumps({
+            "web_panel_user": TEST_USER,
+            "web_panel_password_hash": hash_password(password, iterations=100)}))
+        conf.supybot.plugins.WebPanel.secretsPath.setValue(str(path))
+        self.assertNotError("config plugins.WebPanel.enable True")
+        status, _body, sent = _login(password=password)
+        self.assertEqual(status, 303)
+        self.assertIn("Set-Cookie", sent)
+
+    def test_password_change_ends_sessions(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        headers = self._auth_headers()
+        path = Path(conf.supybot.plugins.WebPanel.secretsPath())
+        path.write_text(json.dumps({
+            "web_panel_user": TEST_USER,
+            "web_panel_password_hash": hash_password("changed", iterations=100)}))
+        later = time.time() + 5
+        os.utime(path, (later, later))
+        status, _ = _raw_request("GET", "/panel/health", headers)
+        self.assertEqual(status, 303)
+
+    def test_logins_and_failures_are_audited_without_secrets(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        _login(password="wrong-secret")
+        _login(username="typed-a-secret-here", password="x")
+        headers = self._auth_headers({"Origin": "http://127.0.0.1:8080"})
+        _status, page = _raw_request("GET", "/panel/", headers)
+        _raw_post_request("/panel/logout",
+                          form={"csrf": _extract_logout_token(page)}, headers=headers)
+        text = (Path(self._tmpdir) / "default_audit.jsonl").read_text()
+        rows = [json.loads(line) for line in text.splitlines()]
+        self.assertEqual(
+            [(r["action"], r["actor"]) for r in rows],
+            [("login_failed", TEST_USER), ("login_failed", "?"),
+             ("login", TEST_USER), ("logout", TEST_USER)])
+        for secret in ("wrong-secret", "typed-a-secret-here", TEST_PASS,
+                       self._cookie.split("=", 1)[1]):
+            self.assertNotIn(secret, text)
 
     def test_bad_host_header_400(self):
         self.assertNotError("config plugins.WebPanel.enable True")
-        headers = {
-            "Host": "evil.example.com",
-            "Authorization": _basic_auth_header(TEST_USER, TEST_PASS),
-        }
+        headers = self._auth_headers({"Host": "evil.example.com"})
         status, _ = _raw_request("GET", "/panel/health", headers)
         self.assertEqual(status, 400)
 
     def test_missing_host_header_400(self):
         self.assertNotError("config plugins.WebPanel.enable True")
-        headers = {"Authorization": _basic_auth_header(TEST_USER, TEST_PASS)}
+        headers = self._auth_headers()
+        del headers["Host"]
         status, _ = _raw_request("GET", "/panel/health", headers)
         self.assertEqual(status, 400)
 
@@ -320,10 +522,9 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
         conf.supybot.plugins.WebPanel.secretsPath.setValue(
             str(Path(self._tmpdir) / "does-not-exist.json"))
         self.assertNotError("config plugins.WebPanel.enable True")
-        headers = dict(DEFAULT_HEADERS,
-                       Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
-        status, _ = _raw_request("GET", "/panel/health", headers)
-        self.assertEqual(status, 503)
+        for path in ("/panel/health", "/panel/login"):
+            status, _ = _raw_request("GET", path, DEFAULT_HEADERS)
+            self.assertEqual(status, 503)
 
     # ---- routing ----
 
@@ -337,22 +538,19 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
         # WebPanelWriteTestCase's test_unallowlisted_post_path_is_405 for
         # the 405-when-enabled-but-unknown-route case this superseded.
         self.assertNotError("config plugins.WebPanel.enable True")
-        headers = dict(DEFAULT_HEADERS,
-                       Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
+        headers = self._auth_headers()
         status, _ = _raw_request("POST", "/panel/health", headers)
         self.assertEqual(status, 403)
 
     def test_bare_panel_redirects(self):
         self.assertNotError("config plugins.WebPanel.enable True")
-        headers = dict(DEFAULT_HEADERS,
-                       Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
+        headers = self._auth_headers()
         status, _ = _raw_request("GET", "/panel", headers)
         self.assertEqual(status, 301)
 
     def test_unknown_authenticated_path_404(self):
         self.assertNotError("config plugins.WebPanel.enable True")
-        headers = dict(DEFAULT_HEADERS,
-                       Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
+        headers = self._auth_headers()
         status, _ = _raw_request("GET", "/panel/nosuchpage", headers)
         self.assertEqual(status, 404)
 
@@ -363,16 +561,11 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
         # in this suite -- this test exists to name that guarantee
         # explicitly rather than leave it implicit.
         self.assertNotError("config plugins.WebPanel.enable True")
-        headers = dict(DEFAULT_HEADERS,
-                       Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
+        headers = self._auth_headers()
         status, _ = _raw_request("GET", "/panel/health", headers)
         self.assertEqual(status, 200)
 
     # ---- file-backed pages: logs ----
-
-    def _auth_headers(self):
-        return dict(DEFAULT_HEADERS,
-                    Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
 
     def test_logs_index_lists_enumerated_channel(self):
         self.assertNotError("config plugins.WebPanel.enable True")
@@ -384,7 +577,7 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
     def test_logs_index_requires_auth(self):
         self.assertNotError("config plugins.WebPanel.enable True")
         status, _ = _raw_request("GET", "/panel/logs", DEFAULT_HEADERS)
-        self.assertEqual(status, 401)
+        self.assertEqual(status, 303)
 
     def test_log_tail_returns_lines(self):
         self.assertNotError("config plugins.WebPanel.enable True")
@@ -503,7 +696,8 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
         status, body = self._enable_and_get("/panel/report")
         self.assertEqual(status, 200)
         self.assertIn(b"the report body", body)
-        self.assertIn(b"total_rows", body)
+        self.assertIn(b"<h3>42</h3><p>Decisions</p>", body)
+        self.assertIn(b"Numbers for this report", body)
 
     # ---- Shild-backed pages: graceful degradation when Shild isn't loaded ----
 
@@ -544,6 +738,237 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
         status, body = self._enable_and_get("/panel/scans")
         self.assertEqual(status, 200)
         self.assertNotIn(b"<script>alert(1)</script>", body)
+
+    def test_history_page_shows_real_actions_and_filters(self):
+        # /panel/history reads four JSONL logs (see history.py's module
+        # docstring). Point every one at this test's tmpdir -- the
+        # registered defaults are relative "data/..." paths that would
+        # resolve to the REAL repo data/ directory under supybot-test's
+        # cwd, which this suite must never touch.
+        now = time.time()
+        sg_path = Path(self._tmpdir) / "spamguard_actions.jsonl"
+        enf_path = Path(self._tmpdir) / "enforcement_actions.jsonl"
+        sil_path = Path(self._tmpdir) / "silence_actions.jsonl"
+        shadow_path = Path(self._tmpdir) / "history_shadow.jsonl"
+
+        sg_path.write_text("\n".join([
+            json.dumps({
+                "source": "limnoria-spamguard", "ts": now - 10,
+                "network": "libera", "channel": "#windrop",
+                "target": {"nick": "spammerdude", "ident": "~x",
+                           "host": "203.0.113.9"},
+                "field": "word", "term": '"><script>alert(1)</script>',
+                "term_id": 7, "outcome": "enforced", "via": "native",
+            }),
+            json.dumps({
+                "source": "limnoria-spamguard", "ts": now - 20,
+                "network": "libera", "channel": "#windrop",
+                "target": {"nick": "wouldbe", "ident": "~x",
+                           "host": "203.0.113.10"},
+                "field": "word", "term": "viagra", "term_id": 8,
+                "outcome": "killswitch", "via": "native",
+            }),
+            "{torn partial line",  # malformed -- must be skipped, not fatal
+        ]) + "\n")
+        enf_path.write_text(json.dumps({
+            "source": "limnoria-shild-enforcement", "id": 42, "ts": now - 5,
+            "network": "libera", "channel": "#windrop",
+            "target": {"nick": "shildban", "ident": "~x",
+                       "host": "198.51.100.4"},
+            "ban_mask": "*!*@198.51.100.4",
+            "reason": "SHILD: 198.51.100.4 proxy (score: 0.9) [ID: 42]",
+            "duration_secs": 3600, "unban_at": now + 3600, "via": "native",
+            "fused_decision": {"action": "ban", "confidence": 0.9,
+                               "source": "classifier", "reason": "proxy"},
+        }) + "\n")
+        sil_path.write_text("")
+        shadow_path.write_text("\n".join([
+            # The shadow decision behind the enforcement record above --
+            # same host, ~same instant -- must be deduped away, not shown
+            # as a second "would ban" row.
+            json.dumps({
+                "source": "limnoria-shadow", "ts": now - 5.2,
+                "network": "libera", "channel": "#windrop",
+                "event_type": "join", "nick": "shildban",
+                "ident": "~x", "host": "198.51.100.4", "account": None,
+                "fused": {"action": "ban", "confidence": 0.9,
+                          "source": "classifier", "reason": "proxy"},
+                "would_have_acted": True, "label_quality": "ok",
+            }),
+            # A warn decision with NO matching action record -- only
+            # visible with include=1.
+            json.dumps({
+                "source": "limnoria-shadow", "ts": now - 30,
+                "network": "libera", "channel": "#windrop",
+                "event_type": "join", "nick": "warned", "ident": "~x",
+                "host": "198.51.100.55", "account": None,
+                "fused": {"action": "warn", "confidence": 0.7,
+                          "source": "classifier", "reason": "suspicious"},
+                "would_have_acted": True, "label_quality": "ok",
+            }),
+        ]) + "\n")
+
+        orig_sg_log = conf.supybot.plugins.SpamGuard.logPath()
+        orig_enf_log = conf.supybot.plugins.Shild.enforcementLogPath()
+        orig_sil_log = conf.supybot.plugins.Shild.silenceLogPath()
+        conf.supybot.plugins.SpamGuard.logPath.setValue(str(sg_path))
+        conf.supybot.plugins.Shild.enforcementLogPath.setValue(str(enf_path))
+        conf.supybot.plugins.Shild.silenceLogPath.setValue(str(sil_path))
+        # shadowDataPath is a WebPanel value -- tearDown already resets
+        # it to "" for this class.
+        conf.supybot.plugins.WebPanel.shadowDataPath.setValue(str(shadow_path))
+        try:
+            status, body = self._enable_and_get("/panel/history")
+            self.assertEqual(status, 200)
+            # Real actions from both plugins, newest first.
+            self.assertIn(b"spammerdude", body)
+            self.assertIn(b"shildban", body)
+            self.assertIn(b"kban", body)
+            # The killswitch non-action and the unmatched warn decision
+            # are hidden by default.
+            self.assertNotIn(b"wouldbe", body)
+            self.assertNotIn(b"warned", body)
+            # Hostile term text is escaped, never raw markup.
+            self.assertNotIn(b"<script>", body)
+            self.assertIn(b"matched", body)
+
+            # include=1 reveals the non-actions, still deduped.
+            status, body = self._enable_and_get("/panel/history?include=1")
+            self.assertEqual(status, 200)
+            self.assertIn(b"wouldbe", body)
+            self.assertIn(b"warned", body)
+            self.assertIn(b"killswitch", body)
+            self.assertIn(b"would warn", body)
+            # The deduped shadow row for the real kban must NOT appear
+            # as a "would ban" -- and its host shows exactly twice (the
+            # enforcement row's host column AND its reason detail), not
+            # a third time from a duplicate shadow row.
+            self.assertNotIn(b"would ban", body)
+            self.assertEqual(body.count(b"198.51.100.4"), 2)
+
+            # Plugin filter narrows to SpamGuard only.
+            status, body = self._enable_and_get(
+                "/panel/history?plugin=SpamGuard&include=1")
+            self.assertEqual(status, 200)
+            self.assertIn(b"spammerdude", body)
+            self.assertNotIn(b"shildban", body)
+            self.assertNotIn(b"warned", body)
+        finally:
+            conf.supybot.plugins.SpamGuard.logPath.setValue(orig_sg_log)
+            conf.supybot.plugins.Shild.enforcementLogPath.setValue(orig_enf_log)
+            conf.supybot.plugins.Shild.silenceLogPath.setValue(orig_sil_log)
+
+    def test_history_page_empty_logs_is_clean_200(self):
+        # Every source missing/empty -> a note, never an error page.
+        empty = Path(self._tmpdir) / "empty.jsonl"
+        empty.write_text("")
+        orig_sg_log = conf.supybot.plugins.SpamGuard.logPath()
+        orig_enf_log = conf.supybot.plugins.Shild.enforcementLogPath()
+        orig_sil_log = conf.supybot.plugins.Shild.silenceLogPath()
+        conf.supybot.plugins.SpamGuard.logPath.setValue(str(empty))
+        conf.supybot.plugins.Shild.enforcementLogPath.setValue(str(empty))
+        conf.supybot.plugins.Shild.silenceLogPath.setValue(str(empty))
+        conf.supybot.plugins.WebPanel.shadowDataPath.setValue(
+            str(Path(self._tmpdir) / "does-not-exist.jsonl"))
+        try:
+            status, body = self._enable_and_get("/panel/history")
+            self.assertEqual(status, 200)
+            self.assertIn(b"No matching entries", body)
+        finally:
+            conf.supybot.plugins.SpamGuard.logPath.setValue(orig_sg_log)
+            conf.supybot.plugins.Shild.enforcementLogPath.setValue(orig_enf_log)
+            conf.supybot.plugins.Shild.silenceLogPath.setValue(orig_sil_log)
+
+    def test_audit_page_shows_panel_write_actions(self):
+        # /panel/audit reads plugins.WebPanel.auditPath -- point it at
+        # this test's tmpdir (the registered default is a RELATIVE
+        # "data/..." path that would resolve to the real repo data/
+        # under supybot-test's cwd, same hazard as the history test
+        # above). auditPath is captured when the callback hooks, so it
+        # must be set BEFORE _enable_and_get enables the plugin.
+        audit_path = Path(self._tmpdir) / "webpanel_actions.jsonl"
+        now = time.time()
+        audit_path.write_text("\n".join([
+            json.dumps({
+                "ts": now - 10, "action": "killswitch_set",
+                "actor": "admin", "client_ip": "10.0.0.5",
+                "detail": {"key": "shild_kill_switch", "value": False},
+            }),
+            json.dumps({
+                # 10 days old -- inside the default (all-time) view but
+                # outside a ?days=7 window, so the days filter has
+                # something real to exclude.
+                "ts": now - 10 * 86400, "action": "term_added",
+                "actor": '"><script>alert(1)</script>',
+                "client_ip": "10.0.0.6",
+                "detail": {"term": "viagra", "category": "word"},
+            }),
+            "{torn partial line",  # malformed -- skipped, not fatal
+        ]) + "\n")
+        orig_audit_path = conf.supybot.plugins.WebPanel.auditPath()
+        conf.supybot.plugins.WebPanel.auditPath.setValue(str(audit_path))
+        try:
+            status, body = self._enable_and_get("/panel/audit")
+            self.assertEqual(status, 200)
+            # Both rows render (newest first: killswitch_set, then the
+            # 10-day-old term_added).
+            self.assertIn(b"killswitch_set", body)
+            self.assertIn(b"term_added", body)
+            self.assertIn(b"admin", body)
+            self.assertIn(b"10.0.0.5", body)
+            # detail renders as readable key=value pairs.
+            self.assertIn(b"key=shild_kill_switch", body)
+            self.assertIn(b"value=false", body)
+            self.assertIn(b"term=viagra", body)
+            self.assertIn(b"category=word", body)
+            # Hostile actor text is escaped, never raw markup.
+            self.assertNotIn(b"<script>", body)
+            self.assertIn(b"matched", body)
+
+            # Action names also appear as dropdown options, so assert on
+            # row-unique content (the client IPs) instead.
+            status, body = self._enable_and_get("/panel/audit?action=term_added")
+            self.assertEqual(status, 200)
+            self.assertIn(b"10.0.0.6", body)
+            self.assertNotIn(b"10.0.0.5", body)
+            self.assertIn(b"term=viagra", body)
+            self.assertNotIn(b"key=shild_kill_switch", body)
+
+            # Actor substring filter (case-insensitive).
+            status, body = self._enable_and_get("/panel/audit?actor=ADMIN")
+            self.assertEqual(status, 200)
+            self.assertIn(b"10.0.0.5", body)
+            self.assertNotIn(b"10.0.0.6", body)
+
+            # Days window excludes the 10-day-old row but keeps the
+            # seconds-old one.
+            status, body = self._enable_and_get("/panel/audit?days=7")
+            self.assertEqual(status, 200)
+            self.assertIn(b"10.0.0.5", body)
+            self.assertNotIn(b"10.0.0.6", body)
+
+            # A filter combination matching nothing -> clean empty note.
+            status, body = self._enable_and_get(
+                "/panel/audit?action=term_added&days=7")
+            self.assertEqual(status, 200)
+            self.assertIn(b"No audit entries", body)
+        finally:
+            conf.supybot.plugins.WebPanel.auditPath.setValue(orig_audit_path)
+
+    def test_audit_page_missing_log_is_clean_200(self):
+        orig_audit_path = conf.supybot.plugins.WebPanel.auditPath()
+        conf.supybot.plugins.WebPanel.auditPath.setValue(
+            str(Path(self._tmpdir) / "does-not-exist.jsonl"))
+        try:
+            self.assertNotError("config plugins.WebPanel.enable True")
+            headers = self._auth_headers()
+            # Logging in wrote the file; take it away again.
+            (Path(self._tmpdir) / "does-not-exist.jsonl").unlink()
+            status, body = _raw_request("GET", "/panel/audit", headers)
+            self.assertEqual(status, 200)
+            self.assertIn(b"No audit entries", body)
+        finally:
+            conf.supybot.plugins.WebPanel.auditPath.setValue(orig_audit_path)
 
     # ---- stats/gate: graceful degradation with nothing loaded/no data ----
 
@@ -744,7 +1169,7 @@ class WebPanelHTTPTestCase(ChannelHTTPPluginTestCase):
                            "skipped, not selectively trusted")
 
 
-class WebPanelWithShildTestCase(ChannelHTTPPluginTestCase):
+class WebPanelWithShildTestCase(_LoggedIn, ChannelHTTPPluginTestCase):
     """Exercises the overview/scans/stats/gate routes with real, loaded
     Shild + ChannelStats instances -- WebPanelHTTPTestCase above
     deliberately never loads either, to prove the no-plugin degradation
@@ -796,6 +1221,7 @@ class WebPanelWithShildTestCase(ChannelHTTPPluginTestCase):
         conf.supybot.plugins.Shild.shadowDataPath.setValue(str(data_path))
         conf.supybot.plugins.Shild.evidence.enabled.setValue(False)
 
+        self._isolate_audit()
         super(ChannelHTTPPluginTestCase, self).setUp()
         httpserver.startServer()
 
@@ -806,11 +1232,8 @@ class WebPanelWithShildTestCase(ChannelHTTPPluginTestCase):
         conf.supybot.plugins.Shild.shadowDataPath.setValue(self._orig_shild_shadow_path)
         conf.supybot.plugins.Shild.evidence.enabled.setValue(
             self._orig_shild_evidence_enabled)
+        self._restore_audit()
         super(ChannelHTTPPluginTestCase, self).tearDown()
-
-    def _auth_headers(self):
-        return dict(DEFAULT_HEADERS,
-                    Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
 
     def test_overview_shows_real_shild_status(self):
         self.assertNotError("config plugins.WebPanel.enable True")
@@ -819,6 +1242,18 @@ class WebPanelWithShildTestCase(ChannelHTTPPluginTestCase):
         self.assertIn(b"classifier", body)
         self.assertIn(b"worker", body)
         self.assertNotIn(b"not loaded", body)
+
+    def test_overview_lists_observe_only_channels(self):
+        node = conf.supybot.plugins.Shild.protection.observeOnlyChannels
+        node.setValue(["test/#watchonly"])
+        try:
+            self.assertNotError("config plugins.WebPanel.enable True")
+            status, body = _raw_request("GET", "/panel/", self._auth_headers())
+            self.assertEqual(status, 200)
+            self.assertIn(b"Observe-only channels", body)
+            self.assertIn(b"test/#watchonly", body)
+        finally:
+            node.setValue([])
 
     def _poll_until(self, path, needle: bytes, timeout=5.0):
         """Polls a route until `needle` appears in the body or `timeout`
@@ -857,10 +1292,11 @@ class WebPanelWithShildTestCase(ChannelHTTPPluginTestCase):
         # must be -- see render.py's module docstring on why escaping
         # applies everywhere, including here), so the literal substring
         # in the response body has &quot; in place of every ".
-        status, body = self._poll_until("/panel/stats", b"&quot;total_rows&quot;: 1")
+        status, body = self._poll_until("/panel/stats", b"Busiest channels")
         self.assertEqual(status, 200)
-        self.assertIn(b"&quot;total_rows&quot;: 1", body)
-        self.assertIn(b"&quot;warn&quot;: 1", body)
+        self.assertIn(b"<h3>1</h3><p>Decisions</p>", body)
+        self.assertIn(b"<h3>1</h3><p>Warned</p>", body)
+        self.assertIn(b"libera/#windrop", body)
 
     def test_stats_shows_activity_heatmap_once_ready(self):
         data_path = conf.supybot.plugins.Shild.shadowDataPath()
@@ -893,10 +1329,12 @@ class WebPanelWithShildTestCase(ChannelHTTPPluginTestCase):
             "gate": {"applied": True, "rule": "downgrade"},
         }) + "\n")
         self.assertNotError("config plugins.WebPanel.enable True")
-        status, body = self._poll_until("/panel/gate", b"&quot;gated&quot;: 1")
+        status, body = self._poll_until("/panel/gate", b"Decisions checked")
         self.assertEqual(status, 200)
-        self.assertIn(b"&quot;gated&quot;: 1", body)
-        self.assertIn(b"&quot;total_rows&quot;: 1", body)
+        self.assertIn(b"Changed by evidence", body)
+        self.assertIn(b"Latest changed decisions", body)
+        self.assertIn(b"dave", body)
+        self.assertIn(b"ban to <strong>warn</strong>", body)
 
     def test_scans_picks_up_shadow_data_path_from_shild(self):
         # WebPanel.shadowDataPath is left empty -- it should derive the
@@ -932,7 +1370,7 @@ class WebPanelWithShildTestCase(ChannelHTTPPluginTestCase):
         self.assertNotIn(b"not loaded", body)
 
 
-class WebPanelWriteTestCase(ChannelHTTPPluginTestCase):
+class WebPanelWriteTestCase(_LoggedIn, ChannelHTTPPluginTestCase):
     """Covers the write surface added 2026-08-24 (/panel/controls/...) --
     the shared gate chain (writeEnabled/host/auth/Content-Type/Origin/
     CSRF), and one real round-trip per write route (GET the page, pull
@@ -974,6 +1412,9 @@ class WebPanelWriteTestCase(ChannelHTTPPluginTestCase):
         self._orig_shild_model_path = conf.supybot.plugins.Shild.classifier.modelPath()
         self._orig_shild_shadow_path = conf.supybot.plugins.Shild.shadowDataPath()
         self._orig_shild_evidence_enabled = conf.supybot.plugins.Shild.evidence.enabled()
+        self._orig_shild_enforcement_path = conf.supybot.plugins.Shild.enforcementLogPath()
+        self._orig_shild_reviews_path = conf.supybot.plugins.Shild.humanReviewsPath()
+        self._orig_shild_unbans_path = conf.supybot.plugins.Shild.pendingUnbansPath()
         self._orig_spamguard_terms_path = conf.supybot.plugins.SpamGuard.termsPath()
 
         model_path = str(Path(self._tmpdir) / "model.npz")
@@ -983,10 +1424,22 @@ class WebPanelWriteTestCase(ChannelHTTPPluginTestCase):
             str(Path(self._tmpdir) / "shadow.jsonl"))
         conf.supybot.plugins.Shild.evidence.enabled.setValue(False)
         conf.supybot.plugins.Shild.ignoreList.setValue([])
+        # Shild's __init__ snapshots enforcementLogPath/pendingUnbansPath
+        # into its Collector/UnbanQueue (humanReviewsPath is read live),
+        # so these must be set BEFORE super().setUp() builds the plugin --
+        # and pointed into tmpdir so a review test's pending-unban file
+        # never lands in the repo's data/ dir.
+        conf.supybot.plugins.Shild.enforcementLogPath.setValue(
+            str(Path(self._tmpdir) / "enforcement.jsonl"))
+        conf.supybot.plugins.Shild.humanReviewsPath.setValue(
+            str(Path(self._tmpdir) / "human_reviews.jsonl"))
+        conf.supybot.plugins.Shild.pendingUnbansPath.setValue(
+            str(Path(self._tmpdir) / "pending_unbans.json"))
 
         conf.supybot.plugins.SpamGuard.termsPath.setValue(
             str(Path(self._tmpdir) / "terms.json"))
 
+        self._isolate_audit()
         super(ChannelHTTPPluginTestCase, self).setUp()
         httpserver.startServer()
 
@@ -1012,15 +1465,15 @@ class WebPanelWriteTestCase(ChannelHTTPPluginTestCase):
         conf.supybot.plugins.Shild.shadowDataPath.setValue(self._orig_shild_shadow_path)
         conf.supybot.plugins.Shild.evidence.enabled.setValue(
             self._orig_shild_evidence_enabled)
+        conf.supybot.plugins.Shild.enforcementLogPath.setValue(
+            self._orig_shild_enforcement_path)
+        conf.supybot.plugins.Shild.humanReviewsPath.setValue(
+            self._orig_shild_reviews_path)
+        conf.supybot.plugins.Shild.pendingUnbansPath.setValue(
+            self._orig_shild_unbans_path)
         conf.supybot.plugins.SpamGuard.termsPath.setValue(self._orig_spamguard_terms_path)
+        self._restore_audit()
         super(ChannelHTTPPluginTestCase, self).tearDown()
-
-    def _auth_headers(self, extra=None):
-        headers = dict(DEFAULT_HEADERS,
-                        Authorization=_basic_auth_header(TEST_USER, TEST_PASS))
-        if extra:
-            headers.update(extra)
-        return headers
 
     def _get_token(self, path: str) -> str:
         status, body = _raw_request("GET", path, self._auth_headers())
@@ -1040,11 +1493,11 @@ class WebPanelWriteTestCase(ChannelHTTPPluginTestCase):
 
     def test_write_gate_chain(self):
         """One cohesive walk through _dispatch_post's exact gate order
-        (see its own docstring): writeEnabled -> Host+auth -> Content-Type
+        (see its own docstring): writeEnabled -> Host+session -> Content-Type
         duck-typing -> Origin/Referer -> route match -> (per-handler) CSRF
         token. Each stage is independently provoked and asserted."""
         # 1. writeEnabled False -> 403 before even Host/auth is checked
-        # (no Authorization header at all -- would 401 if checked first).
+        # (no session at all -- would redirect if checked first).
         self.assertNotError("config plugins.WebPanel.writeEnabled False")
         self.assertNotError("config plugins.WebPanel.enable True")
         status, _ = _raw_request("POST", "/panel/controls/killswitch", DEFAULT_HEADERS)
@@ -1052,13 +1505,13 @@ class WebPanelWriteTestCase(ChannelHTTPPluginTestCase):
 
         self.assertNotError("config plugins.WebPanel.writeEnabled True")
 
-        # 2. No auth -> 401.
-        status, _ = _raw_request("POST", "/panel/controls/killswitch", DEFAULT_HEADERS)
-        self.assertEqual(status, 401)
+        # 2. No session -> sent to the login page, nothing else.
+        status, _body, sent = _exchange(
+            "POST", "/panel/controls/killswitch", ORIGIN_HEADERS)
+        self.assertEqual((status, sent["Location"]), (303, "/panel/login"))
 
-        # 3. Bad Host -> 400, before auth.
-        headers = {"Host": "evil.example.com",
-                   "Authorization": _basic_auth_header(TEST_USER, TEST_PASS)}
+        # 3. Bad Host -> 400, before the session.
+        headers = self._auth_headers({"Host": "evil.example.com"})
         status, _ = _raw_request("POST", "/panel/controls/killswitch", headers)
         self.assertEqual(status, 400)
 
@@ -1167,6 +1620,325 @@ class WebPanelWriteTestCase(ChannelHTTPPluginTestCase):
         self.assertEqual(status, 303)
         self.assertNotIn("203.0.113.5", conf.supybot.plugins.Shild.ignoreList())
 
+    def test_home_page_is_a_dashboard_with_live_status(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        status, body = _raw_request("GET", "/panel/", self._auth_headers())
+        page = body.decode("utf-8")
+        self.assertEqual(status, 200)
+        self.assertIn("Needs attention", page)
+        self.assertIn("Protection", page)
+        self.assertIn("Recent actions", page)
+        self.assertIn("Ban accuracy (Shild)", page)
+        # The main-thread warm pass fills the snapshot (it also runs once at enable).
+        self.irc.getCallback("WebPanel")._run_controls_warm()
+        status, body = _raw_request("GET", "/panel/", self._auth_headers())
+        page = body.decode("utf-8")
+        self.assertNotIn("Live status has not been collected yet", page)
+        self.assertIn(self.irc.network, page)
+
+    def test_history_undo_lifts_a_matching_ban_and_forgets_the_host(self):
+        import time as _t
+        import tempfile
+        from pathlib import Path as _P
+        from supybot.irclib import ChannelState
+        from SpamGuard import hostbans
+        from WebPanel import plugin as wp
+        self.assertNotError("config plugins.WebPanel.enable True")
+        spamguard = self.irc.getCallback("SpamGuard")
+        original = spamguard._host_bans
+        spamguard._host_bans = hostbans.HostBanStore(_P(tempfile.mkdtemp()) / "hb.json")
+        spamguard._host_bans.record("203.0.113.60", "r", 1, "t", "content", now=_t.time())
+        state = ChannelState()
+        state.ops.add(self.irc.nick)
+        state.bans.update({"*!*@203.0.113.60", "*!*@203.0.113.61", "*!*@*"})
+        self.irc.state.channels["#undo"] = state
+        self.irc.afterConnect = True
+        try:
+            while self.irc.takeMsg() is not None:
+                pass
+            # The runner lifts only the matching ban, never the catch-all.
+            wp._run_unban(self.irc.network, "#undo", "203.0.113.60")
+            sent = []
+            while (m := self.irc.takeMsg()) is not None:
+                sent.append(m)
+            self.assertEqual([m.args for m in sent if m.command == "MODE"],
+                             [("#undo", "-b", "*!*@203.0.113.60")])
+            # Not opped: nothing is sent.
+            state.ops.clear()
+            wp._run_unban(self.irc.network, "#undo", "203.0.113.60")
+            self.assertIsNone(self.irc.takeMsg())
+
+            # The history page only carries a token when a row has an Undo button, so
+            # give it one real enforced action to show.
+            log_file = _P(tempfile.mkdtemp()) / "spamguard_actions.jsonl"
+            import json as _json
+            log_file.write_text(_json.dumps({
+                "ts": _t.time(), "network": self.irc.network, "channel": "#undo",
+                "outcome": "enforced", "via": "native", "term": "t", "field": "content",
+                "target": {"nick": "n", "host": "203.0.113.60"}}) + "\n")
+            log_node = conf.supybot.plugins.SpamGuard.logPath
+            old_log = log_node()
+            log_node.setValue(str(log_file))
+            try:
+                token = self._get_token("/panel/history")
+            finally:
+                log_node.setValue(old_log)
+            # The POST validates, forgets the host, and answers with a redirect.
+            status, _ = self._post("/panel/controls/history/undo", {
+                "network": self.irc.network, "channel": "#undo",
+                "host": "203.0.113.60", "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertEqual(spamguard.web_hostbans(), [])
+            status, _ = self._post("/panel/controls/history/undo", {
+                "network": self.irc.network, "channel": "not a channel",
+                "host": "203.0.113.60", "csrf": "stale"})
+            self.assertEqual(status, 303)
+        finally:
+            spamguard._host_bans = original
+            self.irc.state.channels.pop("#undo", None)
+
+    def test_history_review_right_wrong_round_trip(self):
+        """The history page's Right/Wrong buttons -- the web twin of the
+        owner-only `shildreview` -- through the real POST route: same
+        _review_ban code path, humanReviewsPath record with the panel
+        username as reviewer, ignore-list add + pending-unban lift on
+        "wrong", and refusal of any second verdict."""
+        import json as _json
+        import time as _t
+        from pathlib import Path as _P
+        from supybot.irclib import ChannelState
+        self.assertNotError("config plugins.WebPanel.enable True")
+        shild = self.irc.getCallback("Shild")
+        enf_path = _P(self._tmpdir) / "enforcement.jsonl"
+        rev_path = _P(self._tmpdir) / "human_reviews.jsonl"
+        state = ChannelState()
+        state.ops.add(self.irc.nick)
+        state.bans.add("*!*@203.0.113.80")
+        self.irc.state.channels["#rv"] = state
+        self.irc.afterConnect = True
+        try:
+            enf_path.write_text(_json.dumps({
+                "schema_version": 1, "source": "limnoria-shild-enforcement",
+                "id": 7, "ts": _t.time(), "network": self.irc.network,
+                "channel": "#rv",
+                "target": {"nick": "baduser", "ident": "~bad",
+                           "host": "203.0.113.80"},
+                "ban_mask": "*!*@203.0.113.80",
+                "reason": "SHILD: 203.0.113.80 (score: 0.9) [ID: 7]",
+                "duration_secs": 3600, "unban_at": _t.time() + 3600,
+                "via": "native",
+                "fused_decision": {"action": "ban", "confidence": 0.9,
+                                   "source": "classifier", "reason": "x"},
+            }) + "\n")
+            # A pending unban for the same mask, so "wrong" has a real
+            # lift to perform. lift_now runs inline here because the
+            # test's POST handler shares Shild's main-thread ident (see
+            # _lift_pending_unban) -- the schedule handoff itself is for
+            # the production HTTP thread.
+            shild._unbans.add(self.irc.network, "#rv", "*!*@203.0.113.80",
+                              "native", _t.time() + 3600)
+            while self.irc.takeMsg() is not None:
+                pass
+
+            status, body = _raw_request("GET", "/panel/history",
+                                        self._auth_headers())
+            self.assertEqual(status, 200)
+            page = body.decode("utf-8")
+            self.assertIn('action="/panel/controls/history/review"', page)
+            # The review form's OWN csrf scope -- the page can also render
+            # an undo-scoped token, so the generic first-token extractor
+            # would grab the wrong one.
+            m = re.search(
+                r'action="/panel/controls/history/review".*?'
+                r'name="csrf" value="([^"]*)"', page, re.S)
+            self.assertIsNotNone(m, "no review-scoped CSRF token on page")
+            token = html.unescape(m.group(1))
+
+            status, _ = self._post("/panel/controls/history/review", {
+                "ban_id": "7", "verdict": "wrong", "csrf": token})
+            self.assertEqual(status, 303)
+            reviews = [_json.loads(line)
+                       for line in rev_path.read_text().splitlines()]
+            self.assertEqual(len(reviews), 1)
+            self.assertEqual(reviews[0]["verdict"], "allow")
+            self.assertEqual(reviews[0]["ban_id"], 7)
+            self.assertEqual(reviews[0]["reviewer"], TEST_USER)
+            self.assertIn("203.0.113.80",
+                          conf.supybot.plugins.Shild.ignoreList())
+            # The pending unban was lifted for real: MODE -b went out.
+            sent = []
+            while (msg := self.irc.takeMsg()) is not None:
+                sent.append(msg)
+            self.assertIn(("#rv", "-b", "*!*@203.0.113.80"),
+                          [m.args for m in sent if m.command == "MODE"])
+
+            # A second click on the same ban is refused -- still one
+            # record, and the wrong-side effects do not re-run.
+            status, _ = self._post("/panel/controls/history/review", {
+                "ban_id": "7", "verdict": "right", "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertEqual(len(rev_path.read_text().splitlines()), 1)
+
+            # Unknown id, bogus verdict, and a bad CSRF token are all
+            # refused without writing anything.
+            status, _ = self._post("/panel/controls/history/review", {
+                "ban_id": "999", "verdict": "right", "csrf": token})
+            self.assertEqual(status, 303)
+            status, _ = self._post("/panel/controls/history/review", {
+                "ban_id": "7", "verdict": "bogus", "csrf": token})
+            self.assertEqual(status, 303)
+            status, _ = self._post("/panel/controls/history/review", {
+                "ban_id": "7", "verdict": "right", "csrf": "garbage"})
+            self.assertEqual(status, 303)
+            self.assertEqual(len(rev_path.read_text().splitlines()), 1)
+
+            # The recorded verdict replaces the buttons on the page.
+            status, body = _raw_request("GET", "/panel/history",
+                                        self._auth_headers())
+            self.assertEqual(status, 200)
+            self.assertIn(b"marked wrong by testuser", body)
+            self.assertNotIn(
+                b'action="/panel/controls/history/review"', body)
+        finally:
+            self.irc.state.channels.pop("#rv", None)
+            shild._unbans.stop()
+
+    def test_hostbans_page_lists_and_removes(self):
+        import tempfile
+        from pathlib import Path as _P
+        from SpamGuard import hostbans
+        self.assertNotError("config plugins.WebPanel.enable True")
+        spamguard = self.irc.getCallback("SpamGuard")
+        original = spamguard._host_bans
+        spamguard._host_bans = hostbans.HostBanStore(
+            _P(tempfile.mkdtemp()) / "hostbans.json")
+        try:
+            import time as _t
+            spamguard._host_bans.record(
+                "203.0.113.50", "reason", 7, "badterm", "content", now=_t.time(),
+                network="libera", channel="#windrop")
+            status, body = _raw_request("GET", "/panel/controls/hostbans", self._auth_headers())
+            page = body.decode("utf-8")
+            self.assertEqual(status, 200)
+            self.assertIn("203.0.113.50", page)
+            self.assertIn("libera/#windrop", page)
+
+            token = self._get_token("/panel/controls/hostbans")
+            status, _ = self._post("/panel/controls/hostbans/remove",
+                                    {"host": "203.0.113.50", "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertEqual(spamguard.web_hostbans(), [])
+
+            # Already gone (removed elsewhere after the page loaded): a flash, not an error.
+            spamguard._host_bans.record(
+                "203.0.113.50", "reason", 7, "badterm", "content", now=_t.time())
+            token = self._get_token("/panel/controls/hostbans")
+            spamguard._host_bans.remove("203.0.113.50")
+            status, _ = self._post("/panel/controls/hostbans/remove",
+                                    {"host": "203.0.113.50", "csrf": token})
+            self.assertEqual(status, 303)
+
+            status, _ = self._post("/panel/controls/hostbans/remove",
+                                    {"host": "203.0.113.50", "csrf": "bad"})
+            self.assertEqual(status, 303)
+        finally:
+            spamguard._host_bans = original
+
+    def test_term_preview_page(self):
+        import datetime
+        import tempfile
+        self.assertNotError("config plugins.WebPanel.enable True")
+        today = datetime.date.today().isoformat()
+        log_root = Path(tempfile.mkdtemp())
+        (log_root / "libera" / "#windrop").mkdir(parents=True)
+        node = conf.supybot.plugins.WebPanel.channelLogDir
+        original_dir = node()
+        node.setValue(str(log_root))
+        try:
+            self._term_preview_checks(log_root, today)
+        finally:
+            node.setValue(original_dir)
+
+    def _term_preview_checks(self, log_root, today):
+        (log_root / "libera" / "#windrop" / f"#windrop.{today}.log").write_text(
+            f"{today}T10:00:05  <spammer> Hi Guys! It's Madeleine Czura! call me\n"
+            f"{today}T10:01:00  <alice> hello everyone\n")
+        status, body = _raw_request(
+            "GET", "/panel/controls/terms/preview?category=word&text=czura&days=7",
+            self._auth_headers())
+        page = body.decode("utf-8")
+        self.assertEqual(status, 200)
+        self.assertIn("would have hit", page)
+        self.assertIn("spammer", page)
+        self.assertNotIn("alice", page)
+        self.assertIn("Add this term", page)
+
+        status, body = _raw_request(
+            "GET", "/panel/controls/terms/preview?category=word&text=nothinghere",
+            self._auth_headers())
+        self.assertIn("No hits", body.decode("utf-8"))
+
+        # A hostile term is escaped, never reflected raw.
+        status, body = _raw_request(
+            "GET", "/panel/controls/terms/preview?category=word&text=%3Cscript%3Ex",
+            self._auth_headers())
+        self.assertNotIn(b"<script>", body)
+
+        status, body = _raw_request(
+            "GET", "/panel/controls/terms/preview?category=realname&text=x",
+            self._auth_headers())
+        self.assertIn("realnames", body.decode("utf-8"))
+
+    def test_ignore_list_target_both_spamguard_and_shild(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        shild_list = conf.supybot.plugins.Shild.ignoreList
+        sg_list = conf.supybot.plugins.SpamGuard.protection.ignoreHosts
+        sg_list.setValue([])
+        try:
+            token = self._get_token("/panel/controls")
+            status, _ = self._post(
+                "/panel/controls/ignore",
+                {"action": "add", "host": "203.0.113.7", "target": "both", "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertIn("203.0.113.7", shild_list())
+            self.assertIn("203.0.113.7", sg_list())
+
+            token = self._get_token("/panel/controls")
+            status, _ = self._post(
+                "/panel/controls/ignore",
+                {"action": "add", "host": "203.0.113.8", "target": "spamguard", "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertIn("203.0.113.8", sg_list())
+            self.assertNotIn("203.0.113.8", shild_list())
+
+            # Removing from one list leaves the other alone.
+            token = self._get_token("/panel/controls")
+            self._post(
+                "/panel/controls/ignore",
+                {"action": "remove", "host": "203.0.113.7", "target": "spamguard",
+                 "csrf": token})
+            self.assertNotIn("203.0.113.7", sg_list())
+            self.assertIn("203.0.113.7", shild_list())
+
+            # An unknown target changes nothing.
+            token = self._get_token("/panel/controls")
+            status, _ = self._post(
+                "/panel/controls/ignore",
+                {"action": "add", "host": "203.0.113.9", "target": "nope", "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertNotIn("203.0.113.9", shild_list())
+            self.assertNotIn("203.0.113.9", sg_list())
+
+            # The controls page lists both.
+            status, body = _raw_request("GET", "/panel/controls", self._auth_headers())
+            self.assertEqual(status, 200)
+            page = body.decode("utf-8")
+            self.assertIn("SpamGuard ignore list", page)
+            self.assertIn("203.0.113.8", page)
+        finally:
+            sg_list.setValue([])
+            shild_list.setValue([])
+
     def test_channel_toggle_writes(self):
         self.assertNotError("config plugins.WebPanel.enable True")
         shild = self.irc.getCallback("Shild")
@@ -1273,6 +2045,397 @@ class WebPanelWriteTestCase(ChannelHTTPPluginTestCase):
             "/panel/controls/terms/add",
             {"category": "word", "text": "x", "csrf": token})
         self.assertEqual(status, 303)  # never a 500 -- degrades to a flash error instead
+
+    # ---- settings editor (/panel/settings, 2026-12-04) ----
+
+    def test_settings_page_reads_and_shows_not_loaded(self):
+        self.assertNotError("config plugins.WebPanel.enable True")
+        status, body = _raw_request("GET", "/panel/settings", self._auth_headers())
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        # Loaded plugins (this class loads WebPanel/Shild/SpamGuard) show
+        # their allowlisted settings with current values.
+        self.assertIn("SpamGuard", page)
+        self.assertIn("Shild", page)
+        self.assertIn("host-ban auto-reban", page)
+        self.assertIn("observe-only channels", page)
+        # Plugins this class does NOT load render "not loaded" and no
+        # form for their section.
+        self.assertIn("RaidMode", page)
+        self.assertIn("Watchdog", page)
+        self.assertIn("UndernetX", page)
+        raid_idx = page.index("<h2>RaidMode</h2>")
+        watchdog_idx = page.index("<h2>Watchdog</h2>")
+        self.assertIn("not loaded", page[raid_idx:watchdog_idx])
+        # Every rendered form posts to the one settings route and carries
+        # a CSRF token -- never a registry path in the key field.
+        self.assertIn("/panel/controls/settings/set", page)
+        self.assertIn("Save", page)
+        for m in re.finditer(r'name="key" value="([^"]+)"', page):
+            self.assertNotIn(".", m.group(1))
+            self.assertNotIn("/", m.group(1))
+
+    def test_settings_write_roundtrip_is_audited(self):
+        node = conf.supybot.plugins.WebPanel.historyMaxRows
+        original = node()
+        audit_path = Path(self._tmpdir) / "audit.jsonl"
+        orig_audit = conf.supybot.plugins.WebPanel.auditPath()
+        conf.supybot.plugins.WebPanel.auditPath.setValue(str(audit_path))
+        try:
+            self.assertNotError("config plugins.WebPanel.enable True")
+            token = self._get_token("/panel/settings")
+            status, _ = self._post(
+                "/panel/controls/settings/set",
+                {"key": "webpanel_history_max_rows", "value": "250",
+                 "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertEqual(node(), 250)
+            # The node parsed through its own registry type -- an int,
+            # not the string "250".
+            self.assertIsInstance(node(), int)
+
+            entries = [json.loads(l) for l in audit_path.read_text().splitlines()]
+            settings_entries = [e for e in entries if e["action"] == "settings_set"]
+            self.assertEqual(len(settings_entries), 1)
+            detail = settings_entries[0]["detail"]
+            self.assertEqual(detail["key"], "webpanel_history_max_rows")
+            self.assertEqual(detail["old"], original)
+            self.assertEqual(detail["new"], 250)
+        finally:
+            node.setValue(original)
+            conf.supybot.plugins.WebPanel.auditPath.setValue(orig_audit)
+
+    def test_settings_write_channels_list_roundtrip(self):
+        node = conf.supybot.plugins.Shild.protection.observeOnlyChannels
+        original = list(node())
+        try:
+            self.assertNotError("config plugins.WebPanel.enable True")
+            token = self._get_token("/panel/settings")
+            status, _ = self._post(
+                "/panel/controls/settings/set",
+                {"key": "shild_observe_only_channels",
+                 "value": "libera/#watch1 undernet/#watch2", "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertEqual(sorted(node()), ["libera/#watch1", "undernet/#watch2"])
+        finally:
+            node.setValue(original)
+
+    def test_settings_invalid_write_changes_nothing(self):
+        node = conf.supybot.plugins.WebPanel.historyMaxRows
+        original = node()
+        self.assertNotError("config plugins.WebPanel.enable True")
+        token = self._get_token("/panel/settings")
+        for bad in ("abc", "0", "-3", "1.5", ""):
+            status, _ = self._post(
+                "/panel/controls/settings/set",
+                {"key": "webpanel_history_max_rows", "value": bad,
+                 "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertEqual(node(), original, f"value {bad!r} must not be stored")
+        # A bad list entry is rejected the same way.
+        chan_node = conf.supybot.plugins.Shild.protection.observeOnlyChannels
+        chan_orig = list(chan_node())
+        status, _ = self._post(
+            "/panel/controls/settings/set",
+            {"key": "shild_observe_only_channels",
+             "value": "libera/#ok notachannel", "csrf": token})
+        self.assertEqual(status, 303)
+        self.assertEqual(list(chan_node()), chan_orig)
+
+    def test_settings_risky_write_requires_confirmation(self):
+        node = conf.supybot.plugins.SpamGuard.hostBanAutoRebanEnabled
+        original = node()
+        self.assertFalse(original)  # registered default is the safe one
+        try:
+            self.assertNotError("config plugins.WebPanel.enable True")
+            token = self._get_token("/panel/settings")
+            # The risky direction (arming auto-reban) without the
+            # confirmation checkbox is refused and changes nothing.
+            status, _ = self._post(
+                "/panel/controls/settings/set",
+                {"key": "spamguard_host_ban_auto_reban", "value": "true",
+                 "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertFalse(node(),
+                             "auto-reban must NOT arm without confirmation")
+            # With confirmation it goes through.
+            token = self._get_token("/panel/settings")
+            status, _ = self._post(
+                "/panel/controls/settings/set",
+                {"key": "spamguard_host_ban_auto_reban", "value": "true",
+                 "csrf": token, "confirm": "1"})
+            self.assertEqual(status, 303)
+            self.assertTrue(node())
+            # The safe direction back needs no confirmation.
+            token = self._get_token("/panel/settings")
+            status, _ = self._post(
+                "/panel/controls/settings/set",
+                {"key": "spamguard_host_ban_auto_reban", "value": "false",
+                 "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertFalse(node())
+        finally:
+            node.setValue(original)
+
+    def test_settings_unallowlisted_key_refused(self):
+        # The whole point of the allowlist: a registry path (or any
+        # other key shape) in the `key` field must never reach a write.
+        killswitch = conf.supybot.plugins.Shild.protection.killSwitch
+        original = killswitch()
+        self.assertNotError("config plugins.WebPanel.enable True")
+        token = self._get_token("/panel/settings")
+        for bad_key in ("protection.killSwitch",
+                        "plugins.Shild.protection.killSwitch",
+                        "shild_kill_switch",   # a controls.py key, wrong table
+                        "ollama.url", "", "../etc/passwd"):
+            status, _ = self._post(
+                "/panel/controls/settings/set",
+                {"key": bad_key, "value": "false", "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertEqual(killswitch(), original,
+                             f"key {bad_key!r} must never write the kill switch")
+        # And a key for a plugin this class doesn't load is refused too.
+        status, _ = self._post(
+            "/panel/controls/settings/set",
+            {"key": "raidmode_observe_only", "value": "false",
+             "csrf": token, "confirm": "1"})
+        self.assertEqual(status, 303)
+
+    def test_announce_global_and_one_network_changes(self):
+        """2026-12-04: every successful write is announced once in IRC.
+        A GLOBAL change (kill switch) lands in the network's report
+        channel; a change scoped to a DIFFERENT network lands nowhere;
+        one scoped to THIS network lands in the same report channel.
+        The report channel is Shild's relayChannel for the network,
+        falling back to SpamGuard's when Shild's is empty."""
+        import supybot.schedule as sched
+        from supybot.irclib import ChannelState
+        self.assertNotError("config plugins.WebPanel.enable True")
+        # Flush any announce events earlier tests in this class left
+        # pending BEFORE the report channel exists -- they no-op anyway
+        # (nothing to send to), and this keeps their stray [panel]
+        # lines out of this test's takeMsg() assertions.
+        sched.run()
+
+        relay = "#panelrelay"
+        shild_relay = conf.supybot.plugins.Shild.relayChannel
+        spamguard_relay = conf.supybot.plugins.SpamGuard.relayChannel
+        orig_shild = shild_relay.getSpecific(network=self.irc.network)()
+        orig_sg = spamguard_relay.getSpecific(network=self.irc.network)()
+        state = ChannelState()
+        self.irc.state.channels[relay] = state
+        orig_after_connect = self.irc.afterConnect
+        self.irc.afterConnect = True
+        try:
+            while self.irc.takeMsg() is not None:
+                pass
+
+            def pump():
+                sched.run()
+                sent = []
+                while (m := self.irc.takeMsg()) is not None:
+                    sent.append(m)
+                return [m for m in sent
+                        if m.command == "PRIVMSG" and m.args[0] == relay]
+
+            # 1. Global change -> Shild's relayChannel for "test".
+            shild_relay.get(":" + self.irc.network).setValue(relay)
+            spamguard_relay.get(":" + self.irc.network).setValue("")
+            token = self._get_token("/panel/controls")
+            status, _ = self._post(
+                "/panel/controls/killswitch",
+                {"key": "shild_kill_switch", "value": "false",
+                 "csrf": token, "confirm": "1"})
+            self.assertEqual(status, 303)
+            msgs = pump()
+            self.assertEqual(len(msgs), 1, f"expected one announcement, got {msgs!r}")
+            self.assertIn("[panel]", msgs[0].args[1])
+            self.assertIn("kill switch", msgs[0].args[1])
+            # Re-arm so later assertions aren't polluted by state.
+            token = self._get_token("/panel/controls")
+            self._post("/panel/controls/killswitch",
+                       {"key": "shild_kill_switch", "value": "true",
+                        "csrf": token})
+            pump()
+
+            # 2. One-network change scoped to a network that ISN'T
+            # connected -> nothing is sent anywhere.
+            token = self._get_token("/panel/settings")
+            status, _ = self._post(
+                "/panel/controls/settings/set",
+                {"key": "shild_observe_only_channels",
+                 "value": "othernet/#only", "csrf": token})
+            self.assertEqual(status, 303)
+            self.assertEqual(pump(), [])
+
+            # 3. Same setting scoped to THIS network -> announced in the
+            # report channel, old -> new values included. confirm=1:
+            # dropping othernet/#only is the risky removal direction
+            # (observe-only lists re-arm enforcement on removal).
+            token = self._get_token("/panel/settings")
+            status, _ = self._post(
+                "/panel/controls/settings/set",
+                {"key": "shild_observe_only_channels",
+                 "value": "test/#only", "csrf": token, "confirm": "1"})
+            self.assertEqual(status, 303)
+            msgs = pump()
+            self.assertEqual(len(msgs), 1)
+            self.assertIn("[panel]", msgs[0].args[1])
+            self.assertIn("observe-only", msgs[0].args[1])
+            self.assertIn("othernet/#only -> test/#only", msgs[0].args[1])
+            # Restore the setting itself (PluginTestCase only restores
+            # the class `config` dict, not direct POST writes).
+            node = conf.supybot.plugins.Shild.protection.observeOnlyChannels
+            node.setValue([])
+
+            # 4. Shild's relayChannel empty -> SpamGuard's is used.
+            shild_relay.get(":" + self.irc.network).setValue("")
+            spamguard_relay.get(":" + self.irc.network).setValue(relay)
+            token = self._get_token("/panel/controls")
+            status, _ = self._post(
+                "/panel/controls/killswitch",
+                {"key": "spamguard_kill_switch", "value": "false",
+                 "csrf": token, "confirm": "1"})
+            self.assertEqual(status, 303)
+            msgs = pump()
+            self.assertEqual(len(msgs), 1)
+            self.assertIn("SpamGuard", msgs[0].args[1])
+            conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(True)
+            pump()
+        finally:
+            shild_relay.get(":" + self.irc.network).setValue(orig_shild)
+            spamguard_relay.get(":" + self.irc.network).setValue(orig_sg)
+            conf.supybot.plugins.Shild.protection.observeOnlyChannels.setValue([])
+            conf.supybot.plugins.Shild.protection.killSwitch.setValue(True)
+            conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(True)
+            self.irc.state.channels.pop(relay, None)
+            self.irc.afterConnect = orig_after_connect
+
+    def test_daily_summary_posts_once_per_day(self):
+        """2026-12-04: the once-a-day per-network summary reads the four
+        JSONL logs on a worker thread, posts one "[daily] ..." line to the
+        network's report channel, persists the sent date, and does NOT
+        post again on a second tick the same day."""
+        import supybot.schedule as sched
+        from supybot.irclib import ChannelState
+
+        now = time.time()
+        relay = "#panelrelay"
+        tmp = Path(self._tmpdir)
+        shadow_path = tmp / "daily_shadow.jsonl"
+        sg_path = tmp / "daily_spamguard.jsonl"
+        enf_path = tmp / "daily_enf.jsonl"
+        sil_path = tmp / "daily_sil.jsonl"
+        state_path = tmp / "daily_state.json"
+
+        def rec(ts, source, **kw):
+            r = {"ts": ts, "network": "test", "source": source}
+            r.update(kw)
+            return r
+
+        with open(shadow_path, "w") as f:
+            for _ in range(3):
+                f.write(json.dumps(rec(now - 60, "limnoria-shadow",
+                                      event_type="join",
+                                      fused={"action": "allow",
+                                             "source": "classifier"})) + "\n")
+        with open(sg_path, "w") as f:
+            f.write(json.dumps(rec(now - 60, "limnoria-spamguard",
+                                   outcome="enforced")) + "\n")
+        with open(enf_path, "w") as f:
+            f.write(json.dumps(rec(now - 60, "limnoria-shild-enforcement")) + "\n")
+        with open(sil_path, "w") as f:
+            f.write(json.dumps(rec(now - 60, "limnoria-shild-silence")) + "\n")
+
+        web = conf.supybot.plugins.WebPanel
+        shild = conf.supybot.plugins.Shild
+        sg = conf.supybot.plugins.SpamGuard
+        orig = {
+            "shadow": web.shadowDataPath(),
+            "sglog": sg.logPath(),
+            "enf": shild.enforcementLogPath(),
+            "sil": shild.silenceLogPath(),
+            "state": web.dailySummaryStatePath(),
+            "hour": web.dailySummaryHour(),
+        }
+        shild_relay = shild.relayChannel
+        spamguard_relay = sg.relayChannel
+        orig_shild_relay = shild_relay.getSpecific(network=self.irc.network)()
+        orig_sg_relay = spamguard_relay.getSpecific(network=self.irc.network)()
+        state = ChannelState()
+        self.irc.state.channels[relay] = state
+        orig_after_connect = self.irc.afterConnect
+        self.irc.afterConnect = True
+        cb = self.irc.getCallback("WebPanel")
+        try:
+            web.shadowDataPath.setValue(str(shadow_path))
+            sg.logPath.setValue(str(sg_path))
+            shild.enforcementLogPath.setValue(str(enf_path))
+            shild.silenceLogPath.setValue(str(sil_path))
+            web.dailySummaryStatePath.setValue(str(state_path))
+            web.dailySummaryHour.setValue(time.localtime().tm_hour)
+            web.dailySummaryEnabled.setValue(True)
+            shild_relay.get(":" + self.irc.network).setValue(relay)
+            spamguard_relay.get(":" + self.irc.network).setValue("")
+            cb._daily_summary_sent.clear()
+            while self.irc.takeMsg() is not None:
+                pass
+
+            def daily_msgs():
+                sched.run()
+                return [m for m in iter(self.irc.takeMsg, None)
+                        if m.command == "PRIVMSG" and m.args[0] == relay
+                        and "[daily]" in m.args[1]]
+
+            # First tick: worker thread reads the logs, schedules the
+            # send back on the main thread -- poll until it lands.
+            cb._daily_summary_tick()
+            msgs = []
+            for _ in range(200):
+                msgs = daily_msgs()
+                if msgs:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(msgs, "no [daily] summary was posted")
+            self.assertIn("3 joins evaluated", msgs[0].args[1])
+            self.assertIn("1 warning", msgs[0].args[1])
+            self.assertIn("1 Shild ban", msgs[0].args[1])
+            self.assertIn("1 SpamGuard ban", msgs[0].args[1])
+            self.assertEqual(len(msgs), 1)  # counts only -> one line
+
+            # Second tick the same day: already sent -> nothing more,
+            # and no second worker scan.
+            cb._daily_summary_tick()
+            time.sleep(0.2)
+            sched.run()
+            self.assertEqual(daily_msgs(), [])
+
+            # The sent date persisted for restart/reload survival.
+            saved = json.loads(state_path.read_text())
+            self.assertEqual(saved["sent"].get(self.irc.network),
+                             time.strftime("%Y-%m-%d"))
+        finally:
+            web.shadowDataPath.setValue(orig["shadow"])
+            sg.logPath.setValue(orig["sglog"])
+            shild.enforcementLogPath.setValue(orig["enf"])
+            shild.silenceLogPath.setValue(orig["sil"])
+            web.dailySummaryStatePath.setValue(orig["state"])
+            web.dailySummaryHour.setValue(orig["hour"])
+            shild_relay.get(":" + self.irc.network).setValue(orig_shild_relay)
+            spamguard_relay.get(":" + self.irc.network).setValue(orig_sg_relay)
+            self.irc.state.channels.pop(relay, None)
+            self.irc.afterConnect = orig_after_connect
+
+    def test_settings_bad_csrf_changes_nothing(self):
+        node = conf.supybot.plugins.WebPanel.historyMaxRows
+        original = node()
+        self.assertNotError("config plugins.WebPanel.enable True")
+        status, _ = self._post(
+            "/panel/controls/settings/set",
+            {"key": "webpanel_history_max_rows", "value": "999",
+             "csrf": "garbage"})
+        self.assertEqual(status, 303)
+        self.assertEqual(node(), original)
 
 
 class WebPanelControlsAllowlistPathsTestCase(ChannelPluginTestCase):

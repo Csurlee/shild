@@ -63,25 +63,25 @@ conf.registerGlobalValue(
         entire defense against DNS rebinding: without it, a website you
         merely visit could resolve its own hostname to this box's LAN IP
         and reach the panel through your own browser, which would attach
-        your cached Basic-Auth credentials automatically. If the panel is
+        your logged-in session. If the panel is
         bound to a LAN IP (see scripts/bootstrap_runtime.py's
         HTTP_BIND4), that IP:port must be added here too or every
         request will 400.""")),
 )
 
 conf.registerGlobalValue(
-    WebPanel, "authCacheSecs",
-    registry.NonNegativeInteger(300, _(
-        """How long (seconds) a successfully verified username/password
-        is remembered in memory, so the deliberately slow password hash
-        (see auth.py's hash_password) doesn't get re-run on every single
-        page load / live-preview refresh -- Limnoria's HTTP server
-        handles requests serially, so that would let a couple of open
-        browser tabs freeze the panel for everyone. 0 disables the cache
-        (every request re-runs the full hash). Set to 0 temporarily
-        while rotating the panel password, since a cached credential
-        stays valid for up to this long after being changed. Only read
-        at plugin load/reload, not live.""")),
+    WebPanel, "sessionIdleMinutes",
+    registry.PositiveInteger(30, _(
+        """How long (minutes) a login session may sit unused before it
+        ends. A self-refreshing live page counts as use. Only read at
+        plugin load/reload, not live.""")),
+)
+
+conf.registerGlobalValue(
+    WebPanel, "sessionMaxMinutes",
+    registry.PositiveInteger(720, _(
+        """The longest (minutes) a login session lasts, however busy it
+        is. Only read at plugin load/reload, not live.""")),
 )
 
 conf.registerGlobalValue(
@@ -167,6 +167,28 @@ conf.registerGlobalValue(
 )
 
 conf.registerGlobalValue(
+    WebPanel, "historyMaxRows",
+    registry.PositiveInteger(200, _(
+        """Maximum number of rows /panel/history renders per request,
+        newest first, AFTER filtering. This caps what's displayed, not
+        what's read -- each of the four source logs is always tail-read
+        with its own bounded line/byte window regardless (see
+        history.py), so a narrow filter still sees a useful window of
+        history rather than only the newest N rows overall.""")),
+)
+
+conf.registerGlobalValue(
+    WebPanel, "auditMaxRows",
+    registry.PositiveInteger(200, _(
+        """Maximum number of rows /panel/audit renders per request,
+        newest first, AFTER filtering. Same split as historyMaxRows:
+        this caps what's displayed, not what's read -- the audit log is
+        always tail-read with its own bounded window (see
+        audit_view.py), so a narrow filter still sees a useful window
+        of entries rather than only the newest N rows overall.""")),
+)
+
+conf.registerGlobalValue(
     WebPanel, "summaryRefreshSecs",
     registry.PositiveInteger(300, _(
         """How often (seconds) /panel/stats' near-miss/distribution
@@ -187,6 +209,21 @@ conf.registerGlobalValue(
         more expensive of the two -- see stats.py's gate_report()
         wrapper.""")),
 )
+
+class DailySummaryHour(registry.NonNegativeInteger):
+    """Restricts plugins.WebPanel.dailySummaryHour to a real hour of day
+    (0-23) -- NonNegativeInteger alone would accept 47, which could never
+    match a tm_hour and would silently disable the summary forever.
+    Validates BEFORE delegating so a rejected value is never stored."""
+    def setValue(self, v):
+        try:
+            hour = int(v)
+        except (TypeError, ValueError):
+            self.error(v)
+        if hour < 0 or hour > 23:
+            self.error(v)
+        registry.NonNegativeInteger.setValue(self, hour)
+
 
 class LivePreviewSource(registry.String):
     """Restricts plugins.WebPanel.livePreviewSource to a known set of
@@ -313,6 +350,58 @@ conf.registerGlobalValue(
 )
 
 conf.registerGlobalValue(
+    WebPanel, "announceChanges",
+    registry.Boolean(True, _(
+        """Whether every successful write through the panel is also
+        announced once in IRC -- a single "[panel] <who> <what>" line in
+        each concerned network's report channel (Shild's relayChannel
+        for that network, else SpamGuard's; see plugins/WebPanel/
+        announce.py for the routing/message/rate-limit rules). Global
+        changes go to every connected network's report channel; a
+        per-channel change only to its own network's. Read live per
+        write, so toggling it takes effect on the very next change.""")),
+)
+
+conf.registerGlobalValue(
+    WebPanel, "dailySummaryEnabled",
+    registry.Boolean(True, _(
+        """Whether the bot posts a once-a-day "[daily] ..." summary of the
+        last 24 hours to each connected network's report channel (the same
+        channel change announcements use -- Shild's relayChannel for that
+        network, else SpamGuard's; see plugins/WebPanel/dailysummary.py
+        for what is counted and plugins/WebPanel/plugin.py's
+        _daily_summary_tick for the scheduling/state rules). Independent
+        of `enable`: this is an IRC feature, not a web one, so it runs
+        whenever the plugin is loaded even with the panel's HTTP routes
+        off. Read live on every tick.""")),
+)
+
+conf.registerGlobalValue(
+    WebPanel, "dailySummaryHour",
+    DailySummaryHour(8, _(
+        """Hour of day (0-23, server-local time -- the same clock cron and
+        every timestamp in this deployment use) at which the daily
+        summary is sent. The check runs every 60 seconds, so the actual
+        send lands within a minute of the hour; a bot that was down (or
+        had not yet sent that day) catches up at the first tick at or
+        after this hour, and each network is still sent to at most once
+        per day across restarts/reloads (see dailySummaryStatePath).
+        Read live on every tick.""")),
+)
+
+conf.registerGlobalValue(
+    WebPanel, "dailySummaryStatePath",
+    registry.String("webpanel_daily_summary.json", _(
+        """Where the per-network "last summary sent" dates are persisted,
+        so a restart or plugin reload never sends the same day's summary
+        twice (and a network that had nothing to report still counts as
+        sent). Resolved relative to the bot's own working directory
+        (runtime/) -- do NOT prefix with "runtime/" (see the
+        budgetPath/secretsPath docstrings elsewhere in this codebase for
+        the double-"runtime/" bug this exact mistake caused before).""")),
+)
+
+conf.registerGlobalValue(
     WebPanel, "csrfTokenTtlSecs",
     registry.PositiveInteger(1800, _(
         """Rounding bucket (seconds) for the CSRF token embedded in every
@@ -339,6 +428,18 @@ conf.registerGlobalValue(
 )
 
 conf.registerGlobalValue(
+    WebPanel, "humanReviewsPath",
+    registry.String("", _(
+        """Path to Shild's human_reviews.jsonl -- the verdict log shared
+        by the `shildreview` IRC command and /panel/history's Right/Wrong
+        buttons (plugins.Shild.humanReviewsPath is the source of truth;
+        empty derives from it, falling back to
+        "data/human_reviews.jsonl" when Shild's config isn't loaded, same
+        pattern as shadowDataPath). Read by /panel/history to show each
+        ban's existing verdict.""")),
+)
+
+conf.registerGlobalValue(
     WebPanel, "auditPath",
     registry.String("data/webpanel_actions.jsonl", _(
         """Where every successful write action (kill switch flip,
@@ -348,6 +449,7 @@ conf.registerGlobalValue(
         bare path (no "runtime/" prefix -- see the budgetPath/
         secretsPath docstrings elsewhere in this codebase for the
         double-"runtime/" bug this exact mistake caused before). Log
-        only -- no IRC relay line for these actions, by explicit design
-        choice.""")),
+        only -- the IRC announcement for these actions is a separate,
+        one-line "[panel] ..." message (announceChanges below), not a
+        copy of this record.""")),
 )

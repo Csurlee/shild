@@ -1,5 +1,7 @@
 import pytest
 
+import os
+
 from plugins.Shild import geoip
 
 
@@ -108,3 +110,22 @@ def test_maxminddb_not_installed_fails_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(geoip, "maxminddb", None)
 
     assert geoip.lookup_country("1.1.1.1", str(p)) is None
+
+
+def test_updated_file_is_reopened(tmp_path, monkeypatch):
+    countries = iter(["US", "DE"])
+
+    class FakeReader:
+        def __init__(self):
+            self.code = next(countries)
+
+        def get(self, ip):
+            return {"country": {"iso_code": self.code}}
+
+    p = tmp_path / "fake.mmdb"
+    p.write_bytes(b"placeholder")
+    monkeypatch.setattr(geoip.maxminddb, "open_database", lambda path: FakeReader())
+
+    assert geoip.lookup_country("203.0.113.9", str(p)) == "US"
+    os.utime(p, (p.stat().st_atime, p.stat().st_mtime + 10))
+    assert geoip.lookup_country("203.0.113.9", str(p)) == "DE"

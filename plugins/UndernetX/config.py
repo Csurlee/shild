@@ -55,6 +55,24 @@ conf.registerGlobalValue(
     "modeXonID",
     registry.Boolean(True, _("""Whether or not to mode +x on ID""")),
 )
+conf.registerGroup(UndernetX, "nick")
+conf.registerGlobalValue(
+    UndernetX.nick,
+    "regainEnabled",
+    registry.Boolean(True, _("""After a reconnect the old connection can still
+    hold the bot's nick for a few minutes, so the bot ends up on an alternate
+    (shild`). When True, on every network the bot asks for its configured nick again
+    as soon as the holder quits or changes nick, and every regainIntervalSecs
+    while it is on a different nick. It simply retries (no NickServ command is
+    used); a refusal after connecting is harmless.""")),
+)
+conf.registerGlobalValue(
+    UndernetX.nick,
+    "regainIntervalSecs",
+    registry.PositiveInteger(60, _("""How often (seconds) the bot retries its
+    configured nick while it is on a different one. Read when the timer
+    starts, so a change applies from the next reconnect or reload.""")),
+)
 conf.registerGroup(UndernetX, "auth")
 # /msg X@channels.undernet.org login username password
 conf.registerGlobalValue(

@@ -254,6 +254,43 @@ conf.registerGlobalValue(
         result of watching someone else's.""")),
 )
 
+conf.registerGroup(Shild, "devin")
+conf.registerGlobalValue(
+    Shild.devin, "enabled",
+    registry.Boolean(False, _(
+        """Ask the Devin CLI for a second opinion on joins the classifier
+        is unsure about but whose host checks found something. ADVICE ONLY:
+        the answer is logged and relayed, never enforced. Sends nick,
+        ident, host and host-check results (no message text) to Devin's
+        cloud service.""")),
+)
+conf.registerGlobalValue(
+    Shild.devin, "model",
+    registry.String("swe-2-flash-medium", _("""Devin model name.""")),
+)
+conf.registerGlobalValue(
+    Shild.devin, "timeout",
+    registry.PositiveFloat(60.0, _("""Devin run timeout, in seconds.""")),
+)
+conf.registerGlobalValue(
+    Shild.devin, "maxPerHour",
+    registry.PositiveInteger(20, _("""Most Devin runs in any hour.""")),
+)
+conf.registerGlobalValue(
+    Shild.devin, "maxPerDay",
+    registry.PositiveInteger(100, _("""Most Devin runs in any 24 hours.""")),
+)
+conf.registerGlobalValue(
+    Shild.devin, "workDir",
+    registry.String("devin_advisor", _(
+        """Directory holding the lockdown config Devin runs with.""")),
+)
+conf.registerGlobalValue(
+    Shild.devin, "logPath",
+    registry.String("data/devin_advice.jsonl", _(
+        """JSONL log of every Devin second opinion, including failures.""")),
+)
+
 conf.registerGroup(Shild, "report")
 conf.registerGlobalValue(
     Shild.report, "dir",
@@ -774,6 +811,14 @@ conf.registerGlobalValue(
         plugins/Shild/enforcement.py.""")),
 )
 conf.registerGlobalValue(
+    Shild.protection, "observeOnlyChannels",
+    registry.SpaceSeparatedListOfStrings([], _(
+        """Channels, written network/#channel, where Shild analyses, logs
+        and relays but never bans or silences, whatever the kill switch
+        says. A global list so it cannot be dropped from the config the way
+        an unread per-channel value can.""")),
+)
+conf.registerGlobalValue(
     Shild.protection, "banDurationSecs",
     registry.PositiveInteger(3600, _(
         """How long (seconds) a real ban set by Shild lasts before being
@@ -801,6 +846,18 @@ conf.registerGlobalValue(
         Ships False -- same "real enforcement never arms itself"
         convention as killSwitch/xFallbackEnabled elsewhere in this
         deployment. See plugins/Shild/silence.py for the full design.""")),
+)
+conf.registerGlobalValue(
+    Shild, "pendingUnbansPath",
+    registry.String("data/shild_pending_unbans.json", _(
+        """File holding the temporary bans whose unban is still due, so
+        they are lifted even after a restart. Relative to the bot's working
+        directory (runtime/).""")),
+)
+conf.registerGlobalValue(
+    Shild, "humanReviewsPath",
+    registry.String("data/human_reviews.jsonl", _(
+        """Where shildreview verdicts are appended (JSONL).""")),
 )
 conf.registerGlobalValue(
     Shild, "banIdsPath",

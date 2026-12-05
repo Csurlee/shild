@@ -1,11 +1,10 @@
 """Pure authentication logic for WebPanel: password hashing/verification,
-HTTP Basic-Auth header parsing, brute-force lockout, and a short-lived
-verified-credential cache so a slow KDF doesn't become a self-inflicted
-denial of service on Limnoria's serial (non-threading) HTTP server.
+brute-force lockout, and the check behind the login form. Sessions live in
+sessions.py.
 
 No supybot import anywhere in this file -- unit-testable with plain
 pytest, no IRC harness needed. See http.py for how these pieces compose
-into the actual per-request check, and this project's WebPanel design
+into the actual login and session checks, and this project's WebPanel design
 notes (CLAUDE.md) for the threat model this defends -- and does not
 defend -- against. In short: this stops LAN password-guessing and DNS
 rebinding (the latter in http.py, via the Host-header allowlist); it does
@@ -27,7 +26,9 @@ from typing import Optional
 PBKDF2_ALGORITHM = "pbkdf2_sha256"
 DEFAULT_ITERATIONS = 600_000
 _DK_LEN = 32
-_MAX_AUTH_HEADER_LEN = 4096
+# Generous: nothing the old header-based login accepted is refused here.
+_MAX_USERNAME_LEN = 4096
+_MAX_PASSWORD_LEN = 4096
 
 
 def hash_password(password: str, iterations: int = DEFAULT_ITERATIONS) -> str:
@@ -84,85 +85,6 @@ class PanelCredentials:
     password_hash: str
 
 
-def _split_basic_header(header: Optional[str]) -> Optional[str]:
-    """Returns the base64 payload if `header` is a well-formed
-    'Basic <payload>' Authorization value, else None. Deliberately kept
-    separate from decoding the payload (see _decode_basic_payload) --
-    check_request needs to distinguish "no Basic attempt at all" (a
-    browser's normal first request, not an attack) from "a malformed
-    Basic attempt" (which does count toward lockout)."""
-    if not header or len(header) > _MAX_AUTH_HEADER_LEN:
-        return None
-    scheme, _, payload = header.partition(" ")
-    if scheme.lower() != "basic" or not payload:
-        return None
-    return payload
-
-
-def _decode_basic_payload(payload: str) -> Optional[tuple[str, str]]:
-    try:
-        raw = base64.b64decode(payload, validate=True)
-        decoded = raw.decode("utf-8")
-    except (binascii.Error, ValueError, UnicodeDecodeError):
-        return None
-    if ":" not in decoded:
-        return None
-    username, _, password = decoded.partition(":")
-    return username, password
-
-
-def parse_basic_auth(header: Optional[str]) -> Optional[tuple[str, str]]:
-    """Public helper: header -> (username, password) or None for anything
-    malformed (absent, oversized, wrong scheme, bad base64, non-UTF-8, no
-    colon). Splits on the FIRST colon only, since a password may itself
-    contain one. Used directly by tests; check_request below uses the two
-    halves separately for lockout-accounting reasons."""
-    payload = _split_basic_header(header)
-    if payload is None:
-        return None
-    return _decode_basic_payload(payload)
-
-
-class CredentialCache:
-    """Short-lived memory-only cache of already-verified credentials.
-    Limnoria's HTTP server handles requests serially (see http.py's
-    module docstring), and Basic Auth re-sends credentials on every
-    single request/page-load/live-preview-refresh -- re-running a
-    ~200ms PBKDF2 hash that often would let anyone on the LAN wedge the
-    panel for everyone else. Keyed by an HMAC of (username, password)
-    under a random per-process key, so the cache itself never holds a
-    password or anything reversible to one, and it evaporates on
-    process restart/reload.
-    """
-
-    def __init__(self, ttl_secs: float, max_entries: int = 16):
-        self._ttl = ttl_secs
-        self._max_entries = max_entries
-        self._key = os.urandom(32)
-        self._entries: dict[bytes, float] = {}  # digest -> expiry
-
-    def _digest(self, username: str, password: str) -> bytes:
-        msg = username.encode("utf-8") + b"\0" + password.encode("utf-8")
-        return hmac.new(self._key, msg, "sha256").digest()
-
-    def check(self, username: str, password: str, now: float) -> bool:
-        if self._ttl <= 0:
-            return False
-        expiry = self._entries.get(self._digest(username, password))
-        return expiry is not None and expiry > now
-
-    def remember(self, username: str, password: str, now: float) -> None:
-        if self._ttl <= 0:
-            return
-        if len(self._entries) >= self._max_entries:
-            # Bounded by construction: drop the entry expiring soonest
-            # rather than let this grow with e.g. a scripted client that
-            # varies its password on every request.
-            oldest = min(self._entries, key=self._entries.get)
-            del self._entries[oldest]
-        self._entries[self._digest(username, password)] = now + self._ttl
-
-
 class LockoutTracker:
     """Per-client-IP brute-force lockout. Deliberately never sleep()s to
     slow an attacker down: httpserver.py's server is a plain (not
@@ -213,57 +135,29 @@ class AuthResult:
     UNAUTHORIZED = "unauthorized"      # -> 401
 
 
-def check_request(
+def check_login(
     credentials: Optional[PanelCredentials],
-    auth_header: Optional[str],
+    username: str,
+    password: str,
     client_ip: str,
-    cache: CredentialCache,
     lockout: LockoutTracker,
     now: Optional[float] = None,
 ) -> str:
-    """The full per-request auth decision (one of the AuthResult.* values
-    above). Order matters and is deliberate:
+    """The decision for one login attempt (one of the AuthResult.* values).
 
-    1. No credentials configured at all -> fail CLOSED (NOT_CONFIGURED),
-       never fall back to "no auth". See secrets.py's module docstring
-       for why this inverts every other secrets loader's fail-open
-       polarity in this repo.
-    2. No Basic-Auth attempt present at all -> UNAUTHORIZED without
-       touching lockout state. This is a browser's completely normal
-       first request before it has a credential to send; penalizing it
-       would lock out every legitimate first visit.
-    3. A Basic-Auth attempt IS present -> check lockout before doing any
-       decode/verify work, so a locked-out IP can't burn CPU on this
-       path at all.
-    4. Malformed payload (bad base64/UTF-8/no colon) -> counts as a
-       failure; this is a real attempt, just a broken one.
-    5. Verify. Always runs a real KDF call -- against the true hash for
-       a recognized username, against a fixed dummy hash otherwise --
-       so response timing can't distinguish "wrong password" from
-       "unknown username".
+    No credentials configured fails CLOSED. A locked-out IP is refused
+    before any hashing. A real KDF call always runs (against a dummy hash
+    for an unknown username) so timing can't reveal which names exist.
     """
     if now is None:
         now = time.time()
     if credentials is None:
         return AuthResult.NOT_CONFIGURED
-
-    payload = _split_basic_header(auth_header)
-    if payload is None:
-        return AuthResult.UNAUTHORIZED
-
     if lockout.is_locked(client_ip, now):
         return AuthResult.LOCKED
-
-    parsed = _decode_basic_payload(payload)
-    if parsed is None:
+    if len(username) > _MAX_USERNAME_LEN or len(password) > _MAX_PASSWORD_LEN:
         lockout.record_failure(client_ip, now)
         return AuthResult.UNAUTHORIZED
-
-    username, password = parsed
-
-    if cache.check(username, password, now):
-        lockout.record_success(client_ip)
-        return AuthResult.OK
 
     is_known_user = hmac.compare_digest(
         username.encode("utf-8"), credentials.username.encode("utf-8"))
@@ -271,7 +165,6 @@ def check_request(
     verified = verify_password(password, target_hash)
 
     if verified and is_known_user:
-        cache.remember(username, password, now)
         lockout.record_success(client_ip)
         return AuthResult.OK
 

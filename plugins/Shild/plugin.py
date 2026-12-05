@@ -38,19 +38,26 @@ explicitly, see doKick/doMode below).
 """
 from __future__ import annotations
 
+import asyncio
+import functools
+import itertools
 import threading
 import time
 from pathlib import Path
 from typing import Optional
 
 import aiohttp
-from supybot import callbacks, conf, ircmsgs, ircutils, log, schedule, world
+from supybot import callbacks, conf, ircmsgs, ircutils, log, registry, schedule, world
 from supybot.commands import additional, wrap
 
+from shildml import devin
 from shildml import evidence as evidence_mod
 from shildml import fusion
+from shildml import schema
+from shildml.unbans import UnbanQueue
 
 from . import enforcement
+from . import keepsettings
 from . import ollama as ollama_client
 from . import prompts
 from . import proxyscan
@@ -152,6 +159,18 @@ def _short_ban_score(ev: Optional["evidence_mod.HostEvidence"], classifier_confi
     return top if top is not None else round(classifier_confidence * 100)
 
 
+# Unique names for the scheduler events _lift_pending_unban parks on the
+# main thread (schedule.py's duplicate-name assert sits outside its lock,
+# so never reuse one) -- same convention as WebPanel's _undo_counter.
+_review_unban_counter = itertools.count()
+
+# How long the HTTP thread waits for a handed-off review unban before
+# reporting its status as unknown. The main loop normally answers in
+# milliseconds; a timeout just means the lift never ran, and the pending
+# unban stays queued and retries on its own schedule regardless.
+_REVIEW_UNBAN_WAIT_SECS = 5.0
+
+
 class Shild(callbacks.Plugin):
     """SHILD AI + ML classifier -- always logs (shadow mode); additionally
     enforces (real kick+ban) a `ban` verdict only where the bot holds op
@@ -165,6 +184,7 @@ class Shild(callbacks.Plugin):
     def __init__(self, irc):
         self.__parent = super(Shild, self)
         self.__parent.__init__(irc)
+        keepsettings.install()
 
         self._classifier = ClassifierWrapper(self.registryValue("classifier.modelPath"))
         self._context = ContextStore()
@@ -175,16 +195,23 @@ class Shild(callbacks.Plugin):
             max_concurrency=self.registryValue("worker.maxConcurrency"),
         )
         self._worker.start()
+        # Devin second opinions run on their own thread so a slow run can
+        # never delay a real decision or enforcement.
+        self._devin_worker = Worker(max_queue=4, max_concurrency=1)
+        self._devin_worker.start()
+        self._devin_limiter = devin.RateLimiter()
+        self._devin_log = Collector(self.registryValue("devin.logPath"))
         self._collector = Collector(self.registryValue("shadowDataPath"))
         self._moderation_log = Collector(self.registryValue("moderationLogPath"))
         self._enforcement_log = Collector(self.registryValue("enforcementLogPath"))
         self._silence_log = Collector(self.registryValue("silenceLogPath"))
         self._ban_ids = BanIdStore(self.registryValue("banIdsPath"))
-        # Names of scheduled auto-unban events this instance created, so
-        # die() can clean them up rather than leaking a callback bound to
-        # a dead plugin instance across a reload (same pattern as
-        # _reload_event_name below, just plural/dynamic).
-        self._pending_unbans: dict[str, None] = {}
+        self._unbans = UnbanQueue(
+            self.registryValue("pendingUnbansPath"), "shild-unban",
+            lift=self._lift_ban, add_event=schedule.addEvent,
+            remove_event=schedule.removeEvent,
+            warn=lambda text: log.warning("Shild: %s", text))
+        self._unbans.restore()
         self._silences = SilenceStore(self.registryValue("silence.storePath"))
         self._session: Optional[aiohttp.ClientSession] = None  # created inside the worker loop
         self._stats = {"joins": 0, "messages": 0, "decisions": 0, "degraded": 0, "gated": 0,
@@ -209,6 +236,12 @@ class Shild(callbacks.Plugin):
         # the same starting list, then each write back a version missing
         # the other's change. Found via a post-ship code review.
         self._ignore_list_lock = threading.Lock()
+        # The thread __init__ ran on IS Limnoria's main IRC thread (plugin
+        # construction always happens there) -- _lift_pending_unban below
+        # uses this to tell "already on the main thread" (shildreview, and
+        # tests) apart from "HTTP server thread" (web_review_ban), where
+        # _unbans.lift_now's irc.state access must be handed off first.
+        self._main_thread_ident = threading.get_ident()
         self._ollama_latencies_ms: list[float] = []  # bounded ring for p50/p99 in !shildstatus
         self._started_at = time.time()
 
@@ -369,6 +402,15 @@ class Shild(callbacks.Plugin):
             current = self.registryValue("relayChannel", network=network)
             if current:
                 self.setRegistryValue("relayChannel", current, network=network)
+            # A quiet channel's switch may not be read for hours, and an
+            # unread value can be dropped on write-back the same way.
+            try:
+                channels = conf.supybot.networks.get(network).channels()
+            except registry.NonExistentRegistryEntry:
+                continue
+            for channel in channels:
+                if self.registryValue("enabled", channel, network):
+                    self.setRegistryValue("enabled", True, channel, network)
 
     def _sweep_expired_silences(self) -> None:
         """Periodic (silence.checkIntervalSecs) -- lifts any warn-tier
@@ -395,6 +437,20 @@ class Shild(callbacks.Plugin):
                 log.exception("Shild: failed to auto-lift silence %s in %s/%s",
                               record.mask, record.network, record.channel)
 
+    def _lift_ban(self, record) -> bool:
+        """Send one due unban. False = not possible yet, retry later."""
+        live_irc = world.getIrc(record["network"])
+        if live_irc is None:
+            return False
+        channel, mask = record["channel"], record["mask"]
+        if record["via"] == "x":
+            x_cb = live_irc.getCallback("UndernetX")
+            return x_cb is not None and bool(x_cb.unban_via_x(live_irc, channel, mask))
+        if not enforcement.is_opped(live_irc, channel):
+            return False
+        enforcement.unban(live_irc, channel, mask)
+        return True
+
     def die(self):
         try:
             schedule.removeEvent(self._reload_event_name)
@@ -412,12 +468,9 @@ class Shild(callbacks.Plugin):
             schedule.removeEvent(self._silence_sweep_event_name)
         except KeyError:
             pass
-        for event_name in list(self._pending_unbans):
-            try:
-                schedule.removeEvent(event_name)
-            except KeyError:
-                pass
+        self._unbans.stop()
         self._worker.stop()
+        self._devin_worker.stop()
         self.__parent.die()
 
     # ---- helpers ----
@@ -832,10 +885,76 @@ class Shild(callbacks.Plugin):
             )
             self._finish(irc, network, channel, event_type, nick, ident, host, account,
                          ctx, classifier_result, ollama_result, fused, fused_raw, latency_ms, ev)
+            if event_type == "join" and not classifier_confident:
+                self._maybe_ask_devin(irc, network, channel, nick, ident, host,
+                                       classifier_result, fused, ev)
 
         if self.registryValue("decisionCache.enabled"):
             self._decision_cache.mark_in_flight(network, host)
         self._worker.submit(coro_factory, on_result)
+
+    def _spamguard_banned(self, irc, network, channel, host) -> bool:
+        cb = irc.getCallback("SpamGuard")
+        if cb is None:
+            return False
+        try:
+            return cb.recently_banned(network, channel, host)
+        except Exception:
+            log.exception("Shild: could not ask SpamGuard about %s", host)
+            return False
+
+    def _maybe_ask_devin(self, irc, network, channel, nick, ident, host,
+                          classifier_result, fused, evidence) -> None:
+        """Queues a Devin second opinion. Advice only: nothing here feeds
+        fusion, enforcement or silencing -- see shildml/devin.py."""
+        if not self.registryValue("devin.enabled") or not devin.worth_asking(evidence):
+            return
+        if self._spamguard_banned(irc, network, channel, host):
+            return  # already dealt with; a second opinion would only confuse
+        if not self._devin_limiter.allow(self.registryValue("devin.maxPerHour"),
+                                          self.registryValue("devin.maxPerDay")):
+            log.info("Shild: devin rate limit reached, not asking about %s", host)
+            return
+        classifier = None
+        if classifier_result is not None:
+            classifier = {"action": classifier_result.action,
+                          "confidence": round(classifier_result.confidence, 3)}
+        prompt = devin.build_join_prompt(
+            nick=nick, ident=ident, host=host, network=network, channel=channel,
+            evidence_summary=evidence.summary(), classifier=classifier,
+        )
+        options = {"workdir": self.registryValue("devin.workDir"),
+                   "model": self.registryValue("devin.model"),
+                   "timeout": self.registryValue("devin.timeout")}
+
+        async def ask():
+            return await asyncio.get_running_loop().run_in_executor(
+                None, functools.partial(devin.advise, prompt, **options))
+
+        def on_advice(advice):
+            if isinstance(advice, BaseException):
+                advice = devin.Advice(False, error=type(advice).__name__)
+            try:
+                self._devin_log.write({
+                    "ts": time.time(), "network": network, "channel": channel,
+                    "nick": nick, "ident": ident, "host": host,
+                    "classifier": classifier, "bot_action": fused.action,
+                    **advice._asdict(),
+                })
+            except Exception:
+                log.exception("Shild: failed to write devin advice record")
+            if not advice.ok:
+                log.warning("Shild: devin advice failed: %s", advice.error)
+                return
+            note = (" -- already banned by SpamGuard"
+                    if self._spamguard_banned(irc, network, channel, host) else "")
+            self._relay(irc, (
+                f"[devin-advice] {_irc_colorize_action(advice.action)} {nick} "
+                f"({ident}@{host}) in {network}/{channel} "
+                f"({advice.confidence:.0%}, bot: {fused.action}): {advice.reason}{note}"
+            ))
+
+        self._devin_worker.submit(ask, on_advice)
 
     async def _evaluate(self, classifier_confident, ollama_enabled, event_type, nick, ident,
                          host, channel, account, text, ctx, ollama_config, evidence_enabled,
@@ -953,6 +1072,11 @@ class Shild(callbacks.Plugin):
             log.exception("Shild: UndernetX availability check failed")
             return None
 
+    def _observe_only(self, network: str, channel: str) -> bool:
+        wanted = ircutils.toLower(f"{network}/{channel}")
+        return any(ircutils.toLower(entry) == wanted
+                   for entry in self.registryValue("protection.observeOnlyChannels"))
+
     def _maybe_enforce(self, irc, network, channel, nick, ident, host, fused, evidence) -> None:
         """Phase 2: turns a `ban` verdict into a real kick+ban, but only
         where BOTH hold: the global kill switch is off, AND the bot can
@@ -967,6 +1091,8 @@ class Shild(callbacks.Plugin):
         if fused.action != "ban" or fused.degraded:
             return
         if self.registryValue("protection.killSwitch"):
+            return
+        if self._observe_only(network, channel):
             return
 
         xcb = None
@@ -1006,28 +1132,7 @@ class Shild(callbacks.Plugin):
             return
 
         unban_at = time.time() + duration
-        event_name = f"shild-unban-{id(self)}-{network}-{channel}-{mask}-{unban_at}"
-
-        def _do_unban():
-            self._pending_unbans.pop(event_name, None)
-            live_irc = world.getIrc(network)
-            if live_irc is None:
-                return
-            try:
-                if via == "x":
-                    x_cb = live_irc.getCallback("UndernetX")
-                    if x_cb is None:
-                        log.warning("Shild: UndernetX no longer loaded; cannot lift "
-                                    "X ban %s in %s/%s", mask, network, channel)
-                        return
-                    x_cb.unban_via_x(live_irc, channel, mask)
-                else:
-                    enforcement.unban(live_irc, channel, mask)
-            except Exception:
-                log.exception("Shild: failed to auto-unban %s in %s/%s", mask, network, channel)
-
-        self._pending_unbans[event_name] = None
-        schedule.addEvent(_do_unban, unban_at, name=event_name)
+        self._unbans.add(network, channel, mask, via, unban_at)
 
         record = build_enforcement_record(
             id=ban_id,
@@ -1041,6 +1146,8 @@ class Shild(callbacks.Plugin):
             log.exception("Shild: failed to write enforcement action record")
         with self._stats_lock:
             self._stats["enforced"] += 1
+        self._relay(irc, f"[shild] banned {nick}!{ident}@{host} in {network}/{channel} "
+                         f"[ID: {ban_id}] -- if wrong: shildreview {ban_id} wrong")
 
     def _maybe_silence(self, irc, network, channel, nick, ident, host, fused, evidence) -> None:
         """2026-09-04: turns a `warn` verdict into a real but LESSER
@@ -1064,6 +1171,8 @@ class Shild(callbacks.Plugin):
         if fused.action != "warn" or fused.degraded:
             return
         if not self.registryValue("protection.warnSilenceEnabled"):
+            return
+        if self._observe_only(network, channel):
             return
         if not enforcement.is_opped(irc, channel):
             return
@@ -1160,7 +1269,7 @@ class Shild(callbacks.Plugin):
             "evidence_cache_size": self._reputation.cache_size(),
             "budget_stats": self._budget.stats(),
             "kill_switch": self.registryValue("protection.killSwitch"),
-            "pending_unbans": len(self._pending_unbans),
+            "pending_unbans": len(self._unbans),
             "ignore_list_size": len(self.registryValue("ignoreList")),
             "warn_silence_enabled": self.registryValue("protection.warnSilenceEnabled"),
             "active_silences": len(self._silences),
@@ -1788,6 +1897,203 @@ class Shild(callbacks.Plugin):
         irc.replySuccess(f"{host} added to the ignore list.")
     shildignore = wrap(shildignore, ["owner", "somethingWithoutSpaces"])
 
+    def _find_ban(self, ban_id: int) -> Optional[dict]:
+        found = None
+        for record in schema.read_jsonl(self._enforcement_log.path):
+            if isinstance(record, dict) and record.get("id") == ban_id:
+                found = record  # the latest wins
+        return found
+
+    def _find_review(self, ban_id: int) -> Optional[dict]:
+        """The latest human-review record for ban_id, or None. The
+        reviews file is append-only and human-paced (one line per
+        shildreview/web click), so a whole-file scan is cheap and is the
+        only way to be sure an old verdict isn't missed by a tail read."""
+        found = None
+        for record in schema.read_jsonl(self.registryValue("humanReviewsPath")):
+            if isinstance(record, dict) and record.get("ban_id") == ban_id:
+                found = record  # the latest wins
+        return found
+
+    def _lift_pending_unban(self, network: str, channel: str, mask: str):
+        """`self._unbans.lift_now`'s tri-state (True sent / False retrying
+        / None nothing pending), callable from EITHER thread. The IRC
+        command path already runs on the main thread and calls it
+        directly; the WebPanel HTTP thread must never touch irc.state
+        (see web_add_ignore's docstring for the standing rule), so there
+        the call is parked on Limnoria's scheduler and the result awaited
+        briefly. "timeout"/"unscheduled" mean the lift never ran -- the
+        pending unban simply stays queued and retries on its own timer,
+        so reporting them as unknown is honest, never a lost unban."""
+        if threading.get_ident() == self._main_thread_ident:
+            return self._unbans.lift_now(network, channel, mask)
+        box = {}
+        done = threading.Event()
+
+        def job():
+            try:
+                box["value"] = self._unbans.lift_now(network, channel, mask)
+            except Exception:
+                log.exception("Shild: review unban of %s in %s/%s failed",
+                              mask, network, channel)
+                box["value"] = False
+            finally:
+                done.set()
+
+        try:
+            name = f"shildReviewUnban-{next(_review_unban_counter)}-{time.time()}"
+            schedule.addEvent(job, time.time(), name=name)
+        except AssertionError:
+            return "unscheduled"
+        done.wait(_REVIEW_UNBAN_WAIT_SECS)
+        return box.get("value", "timeout")
+
+    def _review_ban(self, ban_id: int, verdict: str, reviewer: str,
+                    note: str = "") -> dict:
+        """The ONE code path behind both `shildreview` (IRC, owner-only)
+        and `web_review_ban` (the panel's Right/Wrong buttons) -- they
+        cannot drift because there is only this. `verdict` is "right" or
+        "wrong"; `reviewer` is whoever is recorded as having judged it
+        (the IRC nick, or the panel's authenticated username). Returns a
+        result dict; `status` is one of "unknown"/"incomplete"/"already"/
+        "unwritable"/"ok". On "ok" the review line is already written and
+        (for "wrong") the host is on the ignore list and any pending
+        unban has been lifted or queued -- callers only format the reply.
+
+        Safe to call from the HTTP thread: _find_ban/_find_review are
+        file reads, write_jsonl_line is a file append, the ignoreList
+        write takes _ignore_list_lock (same as web_add_ignore), and the
+        one irc.state-touching step goes through _lift_pending_unban's
+        main-thread handoff."""
+        record = self._find_ban(ban_id)
+        if record is None:
+            return {"status": "unknown", "ban_id": ban_id}
+        try:
+            network, channel = record["network"], record["channel"]
+            target, mask = record["target"], record["ban_mask"]
+            host = target["host"]
+        except (KeyError, TypeError):
+            return {"status": "incomplete", "ban_id": ban_id}
+        prior = self._find_review(ban_id)
+        if prior is not None:
+            return {"status": "already", "ban_id": ban_id, "prior": prior}
+        wrong = verdict == "wrong"
+        try:
+            schema.write_jsonl_line(self.registryValue("humanReviewsPath"), {
+                "ts": time.time(), "target_ts": record.get("ts"), "ban_id": ban_id,
+                "network": network, "channel": channel,
+                "nick": target.get("nick"), "ident": target.get("ident"), "host": host,
+                "verdict": "allow" if wrong else "ban",
+                "original_fused_action": (record.get("fused_decision") or {}).get("action"),
+                "reviewer": reviewer, "note": note or "",
+            })
+        except OSError:
+            log.exception("Shild: failed to write human review")
+            return {"status": "unwritable", "ban_id": ban_id}
+
+        who = f"ban {ban_id} ({target.get('nick')} {host}, {network}/{channel})"
+        base = {"status": "ok", "ban_id": ban_id, "who": who, "wrong": wrong,
+                "host": host, "network": network, "channel": channel}
+        if not wrong:
+            return dict(base, unban=None, ignored=self._is_ignored(host))
+
+        with self._ignore_list_lock:
+            already_ignored = self._is_ignored(host)
+            if not already_ignored:
+                hosts = self.registryValue("ignoreList")
+                self.setRegistryValue("ignoreList", sorted(hosts + [host]))
+        lifted = self._lift_pending_unban(network, channel, mask)
+        return dict(base, unban=lifted, ignored_already=already_ignored)
+
+    @staticmethod
+    def _unban_state(lifted) -> str:
+        return {
+            True: "unban sent",
+            False: "cannot unban right now, retrying every minute",
+            None: "no unban was pending",
+            "timeout": "unban not attempted in time, still queued for retry",
+            "unscheduled": "unban could not be scheduled, still queued for retry",
+        }.get(lifted, "unban status unknown, still queued for retry")
+
+    def shildreview(self, irc, msg, args, ban_id, verdict, note):
+        """<ban id> <right|wrong> [<note>]
+
+        Records your verdict on a Shild ban, using the [ID: N] from its
+        kick message. "wrong" also lifts the ban if it is still pending
+        and adds the host to the ignore list (undo with shildunignore).
+        Owner-only. Shares _review_ban with the panel's Right/Wrong
+        buttons -- one code path, so the two can never drift.
+        """
+        result = self._review_ban(ban_id, verdict, msg.nick, note)
+        status = result["status"]
+        if status == "unknown":
+            irc.error(f"No Shild ban with ID {ban_id}.")
+            return
+        if status == "incomplete":
+            irc.error(f"The record for ban {ban_id} is incomplete.")
+            return
+        if status == "unwritable":
+            irc.error("Could not save the review; nothing was changed.")
+            return
+        if status == "already":
+            prior = result["prior"]
+            irc.error(
+                f"Ban {ban_id} already has a verdict "
+                f"({prior.get('verdict')} by {prior.get('reviewer')}).")
+            return
+        who = result["who"]
+        if not result["wrong"]:
+            extra = (" The host is still on the ignore list (shildunignore)."
+                     if result["ignored"] else "")
+            irc.reply(f"Recorded {who} as correct.{extra}")
+            return
+        state = self._unban_state(result["unban"])
+        irc.reply(f"Recorded {who} as wrong: {state}; "
+                  f"{result['host']} added to the ignore list.")
+    shildreview = wrap(shildreview, [
+        "owner", "positiveInt", ("literal", ("right", "wrong")), additional("text")])
+
+    def web_review_ban(self, ban_id: int, verdict: str, reviewer: str):
+        """WebPanel write-route entry point -- returns
+        (ok, flash_code, arg, detail): flash_code is ALWAYS a valid
+        plugins/WebPanel/controls.FLASH key (a success code when ok, an
+        error code when not), arg the text it interpolates, and detail
+        the dict the route hands to the audit log + IRC announcer on
+        success (None on failure). Called by plugins/WebPanel/http.py's
+        review route on the HTTP thread; `_review_ban` is constructed to
+        be safe there (the only irc.state touch goes through
+        _lift_pending_unban's main-thread handoff). `verdict` is already
+        restricted to "right"/"wrong" by the caller; `reviewer` is the
+        panel's authenticated username."""
+        result = self._review_ban(ban_id, verdict, reviewer)
+        status = result["status"]
+        ban_id_s = str(result.get("ban_id", ban_id))
+        if status == "unknown":
+            return False, "review_unknown", ban_id_s, None
+        if status == "incomplete":
+            return False, "review_incomplete", ban_id_s, None
+        if status == "unwritable":
+            return False, "review_unwritable", ban_id_s, None
+        if status == "already":
+            prior = result["prior"]
+            arg = (f"Ban {ban_id_s} already has a verdict "
+                   f"({prior.get('verdict')} by {prior.get('reviewer')})")
+            return False, "review_already", arg, None
+        arg = result["who"]
+        detail = {"ban_id": result["ban_id"], "verdict": verdict,
+                  "network": result["network"], "channel": result["channel"],
+                  "host": result["host"]}
+        if not result["wrong"]:
+            return True, "review_right", arg, detail
+        detail["unban"] = result["unban"]
+        if result["unban"] is True:
+            return True, "review_wrong_unbanned", arg, detail
+        if result["unban"] is False:
+            return True, "review_wrong_retry", arg, detail
+        if result["unban"] is None:
+            return True, "review_wrong_no_unban", arg, detail
+        return True, "review_wrong_unban_unknown", arg, detail
+
     def shildunignore(self, irc, msg, args, target):
         """<nick or host/IP>
 
@@ -1850,7 +2156,9 @@ class Shild(callbacks.Plugin):
         pointing at the IRC-only !shildignore for that case (which keeps
         its full nick-resolution behavior, unchanged)."""
         host = (host or "").strip()
-        if not host or not ("." in host or ":" in host):
+        # '/' admits a services cloak (user/aop, libera/staff/x), which has
+        # no dot or colon; a plain nick still has none of the three.
+        if not host or not ("." in host or ":" in host or "/" in host):
             return False, "ignore_needs_host"
         # Locked -- see self._ignore_list_lock's own comment in __init__
         # for the lost-update race this closes (this method runs on the

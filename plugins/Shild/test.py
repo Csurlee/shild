@@ -11,15 +11,21 @@ that module) and by actual shadow-mode running (M5).
 import json
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
 import supybot.conf as conf
 import supybot.ircdb as ircdb
 import supybot.ircutils as ircutils
+from supybot import ircmsgs
 from supybot.test import ChannelPluginTestCase
 
-from shildml import artifact, features
+from shildml import artifact, devin, features, fusion
+from shildml import evidence as evidence_mod
+
+from Shild import enforcement
+from Shild.collector import Collector
 
 
 def _write_dummy_model(path, bias_toward: str = "allow", margin: float = 10.0):
@@ -68,12 +74,20 @@ class ShildTestCase(ChannelPluginTestCase):
         conf.supybot.plugins.Shild.moderationLogPath.setValue(self._moderation_path)
         conf.supybot.plugins.Shild.enforcementLogPath.setValue(self._enforcement_path)
         conf.supybot.plugins.Shild.banIdsPath.setValue(self._ban_ids_path)
+        conf.supybot.plugins.Shild.pendingUnbansPath.setValue(
+            self._ban_ids_path + ".unbans")
         conf.supybot.plugins.Shild.silence.storePath.setValue(self._silence_store_path)
+        self._reviews_path = str(Path(self._tmpdir) / "human_reviews.jsonl")
+        conf.supybot.plugins.Shild.humanReviewsPath.setValue(self._reviews_path)
         # warnSilenceEnabled/quietCapable (2026-09-04) are globals/network
         # values a handful of tests below set directly -- same cross-test
         # state-leak discipline as ignoreList/decisionCache/relayChannel
         # above: reset here so one test's tweak never leaks into another.
         conf.supybot.plugins.Shild.protection.warnSilenceEnabled.setValue(False)
+        conf.supybot.plugins.Shild.devin.enabled.setValue(False)
+        conf.supybot.plugins.Shild.protection.observeOnlyChannels.setValue([])
+        conf.supybot.plugins.Shild.devin.logPath.setValue(
+            str(Path(self._tmpdir) / "devin_advice.jsonl"))
         conf.supybot.plugins.Shild.silence.quietCapable.get(":test").setValue(False)
         conf.supybot.plugins.Shild.report.dir.setValue(str(self._report_dir))
         conf.supybot.plugins.Shild.thresholds.classifierAct.setValue(0.5)
@@ -305,6 +319,86 @@ class ShildTestCase(ChannelPluginTestCase):
         self.assertEqual(record["gate"]["rule"], "contradicted")
         self.assertEqual(record["evidence"]["trust_tier"], "registered")
 
+    def test_observe_only_channel_is_never_acted_on(self):
+        plugin = self.irc.getCallback("Shild")
+        conf.supybot.plugins.Shild.protection.killSwitch.setValue(False)
+        conf.supybot.plugins.Shild.protection.warnSilenceEnabled.setValue(True)
+        conf.supybot.plugins.Shild.protection.observeOnlyChannels.setValue(
+            [f"TEST/{self.channel.upper()}"])
+        original = enforcement.is_opped
+        enforcement.is_opped = lambda irc, channel: True
+        try:
+            for action in ("ban", "warn"):
+                fused = fusion.FusedDecision(
+                    action=action, confidence=0.99, source="classifier", reason="x")
+                self.irc.queue.reset()
+                for method in (plugin._maybe_enforce, plugin._maybe_silence):
+                    method(self.irc, "test", self.channel, "bot1", "~b",
+                           "203.0.113.7", fused, None)
+                self.assertIsNone(self.irc.takeMsg())
+        finally:
+            enforcement.is_opped = original
+            conf.supybot.plugins.Shild.protection.killSwitch.setValue(True)
+
+    def _ask_devin(self, advice, evidence):
+        """Calls the advice hook directly with Devin faked; returns the
+        number of runs and the relayed lines."""
+        calls = []
+
+        def fake_advise(prompt, **kwargs):
+            calls.append(prompt)
+            return advice
+
+        original = devin.advise
+        devin.advise = fake_advise
+        try:
+            conf.supybot.plugins.Shild.relayChannel.get(":test").setValue("#advice")
+            plugin = self.irc.getCallback("Shild")
+            plugin._devin_log = Collector(str(Path(self._tmpdir) / "advice.jsonl"))
+            self.irc.queue.reset()
+            fused = fusion.FusedDecision(
+                action="allow", confidence=0.5, source="classifier", reason="x")
+            plugin._maybe_ask_devin(
+                self.irc, "test", self.channel, "bot1", "~b", "203.0.113.7",
+                None, fused, evidence)
+            deadline = time.time() + 3
+            while calls and not len(self.irc.queue) and time.time() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.1)
+            sent = []
+            while True:
+                msg = self.irc.takeMsg()
+                if msg is None:
+                    break
+                sent.append(" ".join(msg.args))
+            return len(calls), sent
+        finally:
+            devin.advise = original
+
+    def test_devin_advice_is_relayed_and_never_enforced(self):
+        conf.supybot.plugins.Shild.devin.enabled.setValue(True)
+        ev = evidence_mod.HostEvidence(dnsbl_hits=["example.dnsbl"])
+        calls, sent = self._ask_devin(devin.Advice(True, "ban", 0.9, "listed"), ev)
+        self.assertEqual(calls, 1)
+        self.assertTrue(any("[devin-advice]" in line for line in sent), sent)
+        self.assertTrue(all(line.startswith("#advice ") for line in sent), sent)
+
+    def test_devin_not_asked_when_spamguard_already_banned(self):
+        conf.supybot.plugins.Shild.devin.enabled.setValue(True)
+        ev = evidence_mod.HostEvidence(dnsbl_hits=["example.dnsbl"])
+        plugin = self.irc.getCallback("Shild")
+        plugin._spamguard_banned = lambda *args: True
+        try:
+            self.assertEqual(self._ask_devin(None, ev)[0], 0)
+        finally:
+            del plugin._spamguard_banned
+
+    def test_devin_not_asked_when_disabled_or_host_clean(self):
+        flagged = evidence_mod.HostEvidence(dnsbl_hits=["example.dnsbl"])
+        self.assertEqual(self._ask_devin(None, flagged)[0], 0)
+        conf.supybot.plugins.Shild.devin.enabled.setValue(True)
+        self.assertEqual(self._ask_devin(None, evidence_mod.HostEvidence())[0], 0)
+
     def test_trusted_cloak_bypasses_ollama_when_classifier_not_confident(self):
         """2026-08-06 fix: the Tier 0 trust short-circuit used to only fire
         from a CONFIDENT classifier's ban/warn -- shadow-corpus analysis
@@ -432,6 +526,76 @@ class ShildTestCase(ChannelPluginTestCase):
         self.assertIn("(score:", kick_reason)
         self.assertIn("[ID: 1]", kick_reason)
         self.assertEqual(record["reason"], kick_reason)
+
+    def _ban_once(self):
+        conf.supybot.plugins.Shild.enabled.get(self.channel).setValue(True)
+        conf.supybot.plugins.Shild.evidence.enabled.setValue(False)
+        conf.supybot.plugins.Shild.protection.killSwitch.setValue(False)
+        self._grant_op(self.channel)
+        self.irc.feedMsg(self._make_join("baduser", "~bad", "203.0.113.7", self.channel))
+        self._queued()
+
+    def _reviews(self):
+        return [json.loads(line)
+                for line in Path(self._reviews_path).read_text().splitlines()]
+
+    def test_shildreview_wrong_unbans_and_ignores(self):
+        self._ban_once()
+        self.irc.feedMsg(ircmsgs.privmsg(
+            self.irc.nick, "shildreview 1 wrong a friend", prefix=self.prefix))
+        sent = self._queued()
+        unbans = [m for m in sent if m.command == "MODE" and m.args[1] == "-b"]
+        self.assertEqual([m.args[2] for m in unbans], ["*!*@203.0.113.7"])
+        self.assertIn("unban sent", " ".join(m.args[-1] for m in sent))
+        self.assertIn("203.0.113.7", conf.supybot.plugins.Shild.ignoreList())
+        self.assertEqual(len(self.irc.getCallback("Shild")._unbans), 0)
+        review = self._reviews()[0]
+        self.assertEqual((review["verdict"], review["ban_id"], review["note"]),
+                         ("allow", 1, "a friend"))
+
+    def test_shildreview_wrong_without_op_keeps_the_unban(self):
+        self._ban_once()
+        self.irc.state.channels[self.channel].ops.discard(self.irc.nick)
+        self.irc.feedMsg(ircmsgs.privmsg(
+            self.irc.nick, "shildreview 1 wrong", prefix=self.prefix))
+        self.assertIn("retrying", " ".join(m.args[-1] for m in self._queued()))
+        self.assertEqual(len(self.irc.getCallback("Shild")._unbans), 1)
+
+    def test_shildreview_right_only_records(self):
+        self._ban_once()
+        self.irc.feedMsg(ircmsgs.privmsg(
+            self.irc.nick, "shildreview 1 right", prefix=self.prefix))
+        self.assertFalse([m for m in self._queued()
+                          if m.command == "MODE" and m.args[1] == "-b"])
+        self.assertEqual(self._reviews()[0]["verdict"], "ban")
+        self.assertEqual(conf.supybot.plugins.Shild.ignoreList(), [])
+
+    def test_shildreview_unknown_id(self):
+        self.assertRegexp("shildreview 99 wrong", "No Shild ban with ID 99")
+        self.assertFalse(Path(self._reviews_path).exists())
+
+    def test_shildreview_second_verdict_refused(self):
+        # One verdict per ban, shared by both front doors -- a second
+        # shildreview (or a stale panel page's second click) must not
+        # double-record or re-run the wrong-side effects.
+        self._ban_once()
+        self.irc.feedMsg(ircmsgs.privmsg(
+            self.irc.nick, "shildreview 1 right", prefix=self.prefix))
+        self.irc.feedMsg(ircmsgs.privmsg(
+            self.irc.nick, "shildreview 1 wrong", prefix=self.prefix))
+        # _queued() reads the outgoing queue without dequeuing (see its
+        # docstring) -- the KICK/MODE +b from _ban_once are still in it,
+        # so assertRegexp's takeMsg would grab one of those instead of
+        # the reply. Scan the PRIVMSG/NOTICE texts directly instead.
+        replies = " ".join(
+            m.args[-1] for m in self._queued()
+            if m.command in ("PRIVMSG", "NOTICE"))
+        self.assertIn("already has a verdict", replies)
+        reviews = self._reviews()
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0]["verdict"], "ban")
+        # The refused "wrong" must not have touched the ignore list.
+        self.assertEqual(conf.supybot.plugins.Shild.ignoreList(), [])
 
     def test_enforcement_ban_ids_increment_across_separate_bans(self):
         conf.supybot.plugins.Shild.enabled.get(self.channel).setValue(True)
@@ -1140,6 +1304,14 @@ class ShildTestCase(ChannelPluginTestCase):
         self.assertEqual(code, "ignore_added")
         self.assertIn("203.0.113.90", conf.supybot.plugins.Shild.ignoreList())
 
+    def test_web_add_ignore_accepts_cloak(self):
+        cb = self.irc.getCallback("Shild")
+        try:
+            self.assertEqual(cb.web_add_ignore("user/aop"), (True, "ignore_added"))
+            self.assertIn("user/aop", conf.supybot.plugins.Shild.ignoreList())
+        finally:
+            conf.supybot.plugins.Shild.ignoreList.setValue([])
+
     def test_web_add_ignore_rejects_nick_shaped_input(self):
         cb = self.irc.getCallback("Shild")
         ok, code = cb.web_add_ignore("someNick")
@@ -1516,6 +1688,8 @@ class ShildXFallbackTestCase(ChannelPluginTestCase):
         conf.supybot.plugins.Shild.silence.storePath.setValue(
             str(Path(self._tmpdir) / "silences.json"))
         conf.supybot.plugins.Shild.banIdsPath.setValue(self._ban_ids_path)
+        conf.supybot.plugins.Shild.pendingUnbansPath.setValue(
+            self._ban_ids_path + ".unbans")
         conf.supybot.plugins.Shild.thresholds.classifierAct.setValue(0.5)
         conf.supybot.plugins.Shild.enabled.get(self.channel).setValue(True)
         conf.supybot.plugins.Shild.evidence.enabled.setValue(False)
@@ -1687,6 +1861,8 @@ class ShildConfigTestCase(ChannelPluginTestCase):
         self._sg_host_bans_path = str(Path(self._tmpdir) / "spamguard_host_bans.json")
         conf.supybot.plugins.SpamGuard.termsPath.setValue(self._sg_terms_path)
         conf.supybot.plugins.SpamGuard.hostBansPath.setValue(self._sg_host_bans_path)
+        conf.supybot.plugins.SpamGuard.pendingUnbansPath.setValue(
+            self._sg_host_bans_path + ".unbans")
         conf.supybot.plugins.SpamGuard.enabled.get(self.channel).setValue(True)
         conf.supybot.plugins.SpamGuard.floodEnabled.get(self.channel).setValue(True)
         conf.supybot.plugins.SpamGuard.groupFloodEnabled.get(self.channel).setValue(False)

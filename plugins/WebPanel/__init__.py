@@ -8,19 +8,25 @@ docstring for the full read/write boundary.
 import supybot
 from supybot import world
 
-__version__ = "1.14"
+__version__ = "1.15"
 __author__ = supybot.authors.unknown
 __contributors__ = {}
 __url__ = "https://github.com/Csurlee/shild"
 
 from . import auth
+from . import sessions
 from . import secrets
 from . import logs
 from . import render
+from . import scoreboard
 from . import stats
 from . import csrf
 from . import controls
 from . import audit
+from . import audit_view
+from . import settings
+from . import announce
+from . import gateview
 from . import config
 from . import http
 from . import plugin
@@ -36,17 +42,24 @@ from importlib import reload
 # each be reload()ed explicitly HERE too, in dependency order (before
 # http, which imports them), or a reload would keep serving stale code
 # for them while looking like it worked. csrf.py/controls.py/audit.py
-# (2026-08-24) are the same "new submodule reload-list gotcha" applied
-# to the new write-support modules -- added here in the SAME change that
-# introduced them, not after the fact.
+# (2026-08-24), settings.py (2026-12-04) and announce.py (2026-12-04) are the
+# same "new submodule reload-list gotcha" applied to the write-support
+# modules -- added here in the SAME change that introduced them, not after
+# the fact.
 reload(auth)
+reload(sessions)
 reload(secrets)
 reload(logs)
+reload(scoreboard)
 reload(render)
 reload(stats)
 reload(csrf)
 reload(controls)
 reload(audit)
+reload(audit_view)
+reload(settings)
+reload(announce)
+reload(gateview)
 reload(config)
 reload(http)
 reload(plugin)

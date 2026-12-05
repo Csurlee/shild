@@ -378,6 +378,65 @@ def test_controls_overview_escapes_ignore_hosts_and_channel_names():
     assert "<script>" not in html
 
 
+def test_controls_overview_lists_spamguard_ignore_hosts_and_target_choice():
+    switches = [(s, False, True) for s in GLOBAL_SWITCHES]
+    html = render.controls_overview(
+        switches, ["198.51.100.1"], [], "tok", "", write_enabled=True,
+        spamguard_ignore_hosts=["203.0.113.8", "<b>x</b>"])
+    assert "SpamGuard ignore list" in html
+    assert "203.0.113.8" in html
+    assert "<b>x</b>" not in html
+    assert 'name="target" value="spamguard"' in html
+    assert 'name="target" value="shild"' in html
+    assert '<option value="both" selected>' in html
+
+
+def test_controls_overview_spamguard_not_running_note():
+    switches = [(s, False, True) for s in GLOBAL_SWITCHES]
+    html = render.controls_overview(switches, [], [], "tok", "", write_enabled=True)
+    assert "SpamGuard plugin not running" in html
+
+
+def test_controls_hostbans_lists_escapes_and_offers_remove():
+    rec = {"host": "<i>h</i>.example", "field": "content", "term_text": "<b>t</b>",
+           "term_id": 4, "hit_count": 3, "last_seen_at": 1.0, "network": "libera",
+           "channel": "#c", "active": False}
+    html = render.controls_hostbans([rec], "tok", "", write_enabled=True)
+    assert "<i>" not in html and "<b>" not in html
+    assert "libera/#c" in html and "expired" in html and "[id:4]" in html
+    assert 'action="/panel/controls/hostbans/remove"' in html and 'name="csrf"' in html
+
+
+def test_controls_hostbans_empty_and_write_disabled():
+    assert "No host-ban records" in render.controls_hostbans([], "tok", "", write_enabled=True)
+    html = render.controls_hostbans([{"host": "h"}], "tok", "", write_enabled=False)
+    assert "disabled" in html and "Remove" not in html
+
+
+def test_term_preview_renders_verdict_samples_and_escapes():
+    from plugins.SpamGuard import termpreview
+    result = termpreview.Result(days=7, files=2, lines=100, matches=2, people=1)
+    result.samples = [{"ts": "t", "network": "libera", "channel": "#c",
+                       "nick": "<b>x</b>", "field": "text", "text": "<script>1</script>"}]
+    html = render.term_preview(["word"], "word", "<i>q</i>", result, "tok", True)
+    assert "would have hit" in html and "<strong>1</strong> different person" in html
+    assert "<script>" not in html and "<b>x</b>" not in html and "<i>q</i>" not in html
+    assert "Add this term" in html and 'name="csrf"' in html
+    assert "Add this term" not in render.term_preview(
+        ["word"], "word", "q", result, "tok", False)
+
+
+def test_term_preview_no_hits_unsupported_and_empty():
+    from plugins.SpamGuard import termpreview
+    none = render.term_preview(
+        ["word"], "word", "q", termpreview.Result(days=3), "tok", True)
+    assert "No hits in the last 3 days" in none
+    bad = termpreview.Result(supported=False, note="nope")
+    html = render.term_preview(["word"], "realname", "q", bad, "tok", True)
+    assert "nope" in html and "Add this term" not in html
+    assert "Preview" in render.term_preview(["word"], "word", "", None, "tok", False)
+
+
 def test_controls_overview_not_loaded_plugin_shows_note_not_error():
     switches = [(s, None, False) for s in GLOBAL_SWITCHES]
     html = render.controls_overview(switches, [], [], "tok", "", write_enabled=True)
@@ -455,3 +514,21 @@ def test_no_script_tag_is_ever_emitted_from_controls_pages():
                                    write_enabled=True)
     for html in (overview, channel, terms):
         assert "<script" not in html.lower()
+
+
+def test_observe_only_table_escapes_and_marks_missing_plugin():
+    html = render.observe_only_table([("Shild", ["net/#<b>"]), ("SpamGuard", None)])
+    assert "net/#&lt;b&gt;" in html
+    assert "plugin not running" in html
+
+
+def test_observe_only_table_empty_list():
+    assert "(none)" in render.observe_only_table([("Shild", [])])
+
+
+def test_stylesheet_starts_with_a_real_rule_so_the_colour_variables_load():
+    # A stray backslash at the start (a raw literal keeps it) made browsers drop
+    # the first :root block, i.e. every base colour variable (found 2026-12-04).
+    css = render.STYLE_CSS.lstrip()
+    assert css.startswith(b":root {")
+    assert css.count(b"{") == css.count(b"}")

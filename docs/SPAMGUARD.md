@@ -28,7 +28,7 @@ and takes no real enforcement action until **all** of the following hold:
    when the bot does hold op, regardless of the X cache
 
 Every match is logged and relayed regardless of whether it acted, tagged with the exact reason it
-didn't (`killswitch` / `not-opped` / `outside-window` / `exempt`) or that it did (`enforced`) — so
+didn't (`killswitch` / `observe-only` / `not-opped` / `outside-window` / `exempt`) or that it did (`enforced`) — so
 the term list can be tuned against real traffic before ever arming the kill switch. Each `enforced`
 record's `via` field (2026-08-16) is `"native"` or `"x"`.
 
@@ -273,6 +273,9 @@ hilight/caps/mojibake/raid/repeatchars/clonescan enable state.
 | `plugins.SpamGuard.relayChannel` | network | String | `""` | Channel to relay match notices to. Empty disables relaying (logging still happens). |
 | `plugins.SpamGuard.relayRepeatSuppressSecs` | global | Non-negative integer | `300` | How long an identical not-acted-on match (same network/channel/host/field/outcome, e.g. the same exempt host repeatedly tripping `flood`) is suppressed from generating a fresh relay notice. JSONL logging is never affected — only the live relay line. `0` disables suppression (relay every match, the original behavior). |
 | `plugins.SpamGuard.protection.killSwitch` | global | Boolean | `True` (safe) | While `True`, SpamGuard never takes real action anywhere. Independent of Shild's own kill switch. |
+| `plugins.SpamGuard.hostBanWatchEnabled` | global | Boolean | True | A host already in the host-ban history (shared by every network) that joins any watched channel is logged (outcome `host-watch`) and relayed once: where and why it was banned before. Observation only: it never kicks or bans, and the normal checks still run. Skipped when `hostBanAutoRebanEnabled` already re-bans it. Records now remember the network and channel of the first conviction. |
+| `plugins.SpamGuard.protection.ignoreHosts` | global | Space-separated hosts/IPs | empty | SpamGuard never acts on a match from these hosts (exact, case-insensitive); the match is logged with outcome `ignored-host` and not relayed. Separate from Shild's `ignoreList`; the web panel's Controls page adds a host to either list or both. |
+| `plugins.SpamGuard.protection.observeOnlyChannels` | global | Space-separated `network/#channel` | empty | In these channels SpamGuard logs and relays matches (outcome `observe-only`) but never kicks or bans. Separate from Shild's list of the same name. |
 | `plugins.SpamGuard.protection.banDurationSecs` | global | Positive integer | `3600` | How long a real ban lasts before automatic unban. |
 | `plugins.SpamGuard.protection.kickReason` | global | String | `You are not welcome here!` | Reason text embedded in the kick message (see format below). May contain a literal `{term}` placeholder, substituted with the matched term's text — a value with no placeholder is used as-is. |
 | `plugins.SpamGuard.floodEnabled` | channel | Boolean | `False` | Whether the flood heuristic is checked in this channel. Not op-settable. |
@@ -353,8 +356,8 @@ remembering a convicted host well after either of those.
 auto-reban action is a separate, explicit arm switch**: `plugins.SpamGuard.hostBanAutoRebanEnabled`
 (default `False`, global). Once armed, every JOIN checks the store FIRST — ahead of even `black` —
 and if the host has a live (non-expired) record, **and the rejoining identity is ALSO running
-unverified ident** (leading `~`), it's immediately re-kicked+banned using the exact original kick
-message, no fresh term match needed. A rejoin from that same host with a *real* ident server is left
+unverified ident** (leading `~`), it's immediately re-kicked+banned, no fresh term match needed, with a
+message naming the current identity, the earlier term and its id (`SpamGuard: repeat ban - ...`). A rejoin from that same host with a *real* ident server is left
 completely alone — same "not evidence this is the same actor" reasoning as the mask change above,
 and it's a plain fall-through to the normal black/nick/ident/realname/heuristic chain, not a special
 exemption.

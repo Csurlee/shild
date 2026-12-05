@@ -13,6 +13,7 @@ approach for Shild's equivalent module.
 """
 import json
 import tempfile
+import time
 from pathlib import Path
 
 import supybot.conf as conf
@@ -20,6 +21,8 @@ import supybot.ircdb as ircdb
 import supybot.ircmsgs as ircmsgs
 import supybot.ircutils as ircutils
 from supybot.test import ChannelPluginTestCase
+
+from SpamGuard import enforcement
 
 
 class SpamGuardTestCase(ChannelPluginTestCase):
@@ -59,6 +62,8 @@ class SpamGuardTestCase(ChannelPluginTestCase):
         conf.supybot.plugins.SpamGuard.hostBanAutoRebanEnabled.setValue(False)
         self._host_bans_path = str(Path(self._tmpdir) / "spamguard_host_bans.json")
         conf.supybot.plugins.SpamGuard.hostBansPath.setValue(self._host_bans_path)
+        conf.supybot.plugins.SpamGuard.pendingUnbansPath.setValue(
+            self._host_bans_path + ".unbans")
         # Protection defaults to safe (killSwitch=True) -- each
         # enforcement test below flips it explicitly, same convention as
         # Shild's own test.py, so the test itself documents the state it
@@ -89,6 +94,67 @@ class SpamGuardTestCase(ChannelPluginTestCase):
     # would treat every simulated user as exempt regardless of the
     # scenario under test.
     _DEFAULT_HOST = "203.0.113.99__no_testcap__"
+
+    def test_observe_only_channel_is_never_acted_on(self):
+        conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(False)
+        conf.supybot.plugins.SpamGuard.protection.observeOnlyChannels.setValue(
+            [f"TEST/{self.channel.upper()}"])
+        original = enforcement.is_opped
+        enforcement.is_opped = lambda irc, channel: True
+        try:
+            self._join()
+            self.irc.queue.reset()
+            self.irc.feedMsg(self._spam_msg())
+            queued = []
+            while (m := self.irc.takeMsg()) is not None:
+                queued.append(m.command)
+            self.assertNotIn("KICK", queued)
+            self.assertNotIn("MODE", queued)
+            record = json.loads(
+                Path(self._log_path).read_text().strip().splitlines()[-1])
+            self.assertEqual(record["outcome"], "observe-only")
+        finally:
+            enforcement.is_opped = original
+            conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(True)
+            conf.supybot.plugins.SpamGuard.protection.observeOnlyChannels.setValue([])
+
+    def test_ignored_host_is_never_acted_on(self):
+        conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(False)
+        conf.supybot.plugins.SpamGuard.protection.ignoreHosts.setValue(
+            [self._DEFAULT_HOST.upper()])
+        original = enforcement.is_opped
+        enforcement.is_opped = lambda irc, channel: True
+        try:
+            self._join()
+            self.irc.queue.reset()
+            self.irc.feedMsg(self._spam_msg())
+            queued = []
+            while (m := self.irc.takeMsg()) is not None:
+                queued.append(m.command)
+            self.assertNotIn("KICK", queued)
+            self.assertNotIn("MODE", queued)
+            record = json.loads(
+                Path(self._log_path).read_text().strip().splitlines()[-1])
+            self.assertEqual(record["outcome"], "ignored-host")
+        finally:
+            enforcement.is_opped = original
+            conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(True)
+            conf.supybot.plugins.SpamGuard.protection.ignoreHosts.setValue([])
+
+    def test_web_ignore_add_and_remove(self):
+        cb = self.irc.getCallback("SpamGuard")
+        try:
+            self.assertEqual(cb.web_add_ignore("someNick"), (False, "ignore_needs_host"))
+            self.assertEqual(cb.web_add_ignore("user/aop"), (True, "ignore_added"))
+            self.assertEqual(cb.web_remove_ignore("user/aop"), (True, "ignore_removed"))
+            self.assertEqual(cb.web_add_ignore("203.0.113.5"), (True, "ignore_added"))
+            self.assertEqual(cb.web_add_ignore("203.0.113.5"), (True, "ignore_added"))
+            self.assertEqual(
+                list(conf.supybot.plugins.SpamGuard.protection.ignoreHosts()), ["203.0.113.5"])
+            self.assertEqual(cb.web_remove_ignore("203.0.113.5"), (True, "ignore_removed"))
+            self.assertEqual(cb.web_remove_ignore("203.0.113.5"), (False, "ignore_not_found"))
+        finally:
+            conf.supybot.plugins.SpamGuard.protection.ignoreHosts.setValue([])
 
     def _spam_msg(self, nick="primaryocelo", ident="~ocelo", host=_DEFAULT_HOST):
         return ircmsgs.privmsg(
@@ -141,6 +207,19 @@ class SpamGuardTestCase(ChannelPluginTestCase):
         return [json.loads(line) for line in Path(self._log_path).read_text().strip().splitlines()]
 
     # ---- migration (2026-08-11) ----
+
+    def test_due_unban_is_sent_only_while_opped(self):
+        cb = self.irc.getCallback("SpamGuard")
+        record = {"network": self.irc.network, "channel": self.channel,
+                  "mask": "*!*@bad.example", "via": "native", "unban_at": 0.0}
+        self.irc.state.channels[self.channel].ops.discard(self.irc.nick)
+        self.assertFalse(cb._lift_ban(record))
+        self.irc.state.channels[self.channel].ops.add(self.irc.nick)
+        self.assertTrue(cb._lift_ban(record))
+        msg = self.irc.takeMsg()
+        while msg is not None and msg.command != "MODE":
+            msg = self.irc.takeMsg()
+        self.assertEqual(msg.args[1:], ("-b", "*!*@bad.example"))
 
     def test_migration_skips_whitespace_only_legacy_entries(self):
         """Real, confirmed-live corruption: a legacy registry list whose
@@ -379,6 +458,65 @@ class SpamGuardTestCase(ChannelPluginTestCase):
         self.assertIn('"Czura"', record.kick_reason)
         self.assertEqual(record.hit_count, 1)
 
+    def test_host_ban_records_where_it_happened(self):
+        conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(False)
+        self._grant_op(self.channel)
+        self._join()
+        self.irc.feedMsg(self._spam_msg())
+        record = self._plugin._host_bans.all()[0]
+        self.assertEqual((record.network, record.channel), (self.irc.network, self.channel))
+
+    def _convict_host(self):
+        conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(False)
+        self._grant_op(self.channel)
+        self._join()
+        self.irc.feedMsg(self._spam_msg())
+        self.irc.queue.reset()
+
+    def _relayed(self):
+        return [m.args[1] for m in self._queued()
+                if m.command == "PRIVMSG" and m.args[0] == "#relay"]
+
+    def test_watch_announces_a_known_bad_host_without_acting(self):
+        conf.supybot.plugins.SpamGuard.relayChannel.get(":" + self.irc.network).setValue("#relay")
+        self._convict_host()
+        self._join("brandnewnick", "~different", self._DEFAULT_HOST)
+        lines = [l for l in self._relayed() if "watching" in l]
+        self.assertEqual(len(lines), 1, self._relayed())
+        self.assertIn(f"banned before in {self.irc.network}/{self.channel}", lines[0])
+        self.assertIn("not acted on", lines[0])
+        self.assertEqual([m for m in self._queued() if m.command in ("KICK", "MODE")], [])
+        self.assertEqual(self._log_records()[-1]["outcome"], "host-watch")
+
+    def test_watch_can_be_switched_off(self):
+        conf.supybot.plugins.SpamGuard.relayChannel.get(":" + self.irc.network).setValue("#relay")
+        conf.supybot.plugins.SpamGuard.hostBanWatchEnabled.setValue(False)
+        try:
+            self._convict_host()
+            self._join("brandnewnick", "~different", self._DEFAULT_HOST)
+            self.assertEqual([l for l in self._relayed() if "watching" in l], [])
+        finally:
+            conf.supybot.plugins.SpamGuard.hostBanWatchEnabled.setValue(True)
+
+    def test_watch_ignores_a_host_never_banned_and_an_expired_record(self):
+        conf.supybot.plugins.SpamGuard.relayChannel.get(":" + self.irc.network).setValue("#relay")
+        self._join("clean", "~c", "198.51.100.77__no_testcap__")
+        self.assertEqual([l for l in self._relayed() if "watching" in l], [])
+        old = time.time() - 40 * 86400
+        self._plugin._host_bans.record("198.51.100.88__no_testcap__", "r", 1, "x", "content", now=old)
+        self._join("late", "~l", "198.51.100.88__no_testcap__")
+        self.assertEqual([l for l in self._relayed() if "watching" in l], [])
+
+    def test_web_hostbans_list_and_remove(self):
+        self._convict_host()
+        rows = self._plugin.web_hostbans()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["host"], self._DEFAULT_HOST)
+        self.assertTrue(rows[0]["active"])
+        self.assertEqual(self._plugin.web_remove_hostban(self._DEFAULT_HOST), (True, "hostban_removed"))
+        self.assertEqual(self._plugin.web_remove_hostban(self._DEFAULT_HOST), (False, "hostban_not_found"))
+        self.assertEqual(self._plugin.web_hostbans(), [])
+
     def test_ident_field_match_never_records_a_host_ban(self):
         """Scope check: only host-fallback-masked enforcement records --
         ident/nick matches already target something narrower and more
@@ -394,8 +532,8 @@ class SpamGuardTestCase(ChannelPluginTestCase):
     def test_rejoin_with_unverified_ident_auto_rebans_with_original_message(self):
         """The core feature: a rejoin from a previously-convicted host,
         under an entirely different nick, with unverified ident, is
-        auto-rebanned using the EXACT original kick message -- no fresh
-        term match involved at all."""
+        auto-rebanned with a message naming the NEW identity and the first
+        conviction's id -- no fresh term match involved at all."""
         conf.supybot.plugins.SpamGuard.protection.killSwitch.setValue(False)
         conf.supybot.plugins.SpamGuard.hostBanAutoRebanEnabled.setValue(True)
         self._grant_op(self.channel)
@@ -410,7 +548,13 @@ class SpamGuardTestCase(ChannelPluginTestCase):
         bans = [m for m in self._queued() if m.command == "MODE" and m.args[1] == "+b"]
         self.assertEqual(len(kicks), 2, "the rejoin must trigger a second real kick")
         self.assertEqual(kicks[1].args[1], "brandnewnick")
-        self.assertEqual(kicks[1].args[2], original_reason, "must reuse the FIRST kick message verbatim")
+        repeat = kicks[1].args[2]
+        self.assertIn(f"repeat ban - brandnewnick!~different@{self._DEFAULT_HOST}", repeat)
+        self.assertIn(original_reason[original_reason.rindex("[id:"):], repeat)
+        cb = self.irc.getCallback("SpamGuard")
+        self.assertTrue(cb.recently_banned(
+            self.irc.network, self.channel.upper(), self._DEFAULT_HOST))
+        self.assertFalse(cb.recently_banned(self.irc.network, self.channel, "192.0.2.99"))
         self.assertEqual(bans[1].args[2], f"*!~*@{self._DEFAULT_HOST}")
         self.assertEqual(self._log_records()[-1]["field"], "host_history")
 

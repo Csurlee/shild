@@ -18,6 +18,25 @@ def test_record_first_sighting_sets_every_field(tmp_path):
     assert r.hit_count == 1
 
 
+def test_provenance_is_kept_from_the_first_conviction(tmp_path):
+    store = HostBanStore(tmp_path / "hostbans.json")
+    store.record("2.2.2.2", "r", 1, "t", "content", now=1.0, network="libera", channel="#a")
+    r2 = store.record("2.2.2.2", "r2", 2, "t2", "content", now=2.0, network="undernet", channel="#b")
+    assert (r2.network, r2.channel) == ("libera", "#a")
+    reloaded = HostBanStore(tmp_path / "hostbans.json").get("2.2.2.2", now=3.0, retention_secs=100)
+    assert (reloaded.network, reloaded.channel) == ("libera", "#a")
+
+
+def test_records_written_before_provenance_still_load(tmp_path):
+    import json
+    path = tmp_path / "hostbans.json"
+    path.write_text(json.dumps({"hosts": [{
+        "host": "3.3.3.3", "kick_reason": "r", "term_id": 1, "term_text": "t",
+        "field": "content", "first_seen_at": 1.0, "last_seen_at": 1.0, "hit_count": 1}]}))
+    r = HostBanStore(path).get("3.3.3.3", now=2.0, retention_secs=100)
+    assert r is not None and r.network == "" and r.channel == ""
+
+
 def test_record_second_fresh_sighting_refreshes_timestamp_not_reason(tmp_path):
     store = HostBanStore(tmp_path / "hostbans.json")
     store.record("1.1.1.1", "original reason", 1, "Czura", "content", now=1000.0)

@@ -199,6 +199,14 @@ silently discard real join evaluations queued behind it. `auditMaxUsers`'s defau
 well under the worker's own queue capacity for this reason; run this during a quiet moment, not
 mid-raid, and check the worker's dropped-count in `shildstatus` afterward if in doubt.
 
+### `shildreview <ban id> <right|wrong> [note]`
+
+Owner-only. Your verdict on a ban, by the `[ID: N]` in its kick message (also posted to the relay
+channel when the ban happens). `wrong` lifts the ban if its unban is still pending (retrying if the
+bot cannot right now) and adds the host to the ignore list; undo that with `shildunignore`. Both
+verdicts are appended to `plugins.Shild.humanReviewsPath`; nothing retrains from them
+automatically. Covers Shild bans only, not warnings or SpamGuard.
+
 ### `shildignore <nick or host/IP>`
 
 ```
@@ -484,7 +492,28 @@ lookup just finds nothing, same as before this feature existed.
 |---|---|---|---|
 | `plugins.Shild.protection.killSwitch` | Boolean | `True` (safe) | Global override: while `True`, Shild never takes a real enforcement action anywhere, regardless of op status. Shadow logging/relay is unaffected either way. |
 | `plugins.Shild.protection.banDurationSecs` | Positive integer | `3600` (60 min) | How long a real ban lasts before automatic unban. |
+| `plugins.Shild.protection.observeOnlyChannels` | Space-separated `network/#channel` | empty | Channels where Shild analyses, logs and relays but never bans or silences, whatever the kill switch says. SpamGuard has its own list. |
 | `plugins.Shild.protection.warnSilenceEnabled` | Boolean | `False` (safe) | 2026-09-04: separate arm switch turning a `warn` verdict into a real but LESSER action (quiet, or a ban with no kick) — see "Warn-tier silence" below. Independent of `killSwitch` above. |
+
+### Restarts and reboots
+
+Temporary bans are saved to `plugins.Shild.pendingUnbansPath` (SpamGuard has its own
+`plugins.SpamGuard.pendingUnbansPath`) until the unban has been sent, so a restart does not make
+them permanent. An unban that is due while the bot is offline, not in the channel, not opped or not
+logged in to X is retried every minute, and given up with a warning after seven days.
+
+Without a systemd unit (which needs sudo), a user crontab line starts the bot after a reboot:
+
+```
+@reboot sleep 60 && $HOME/shild-py/scripts/botctl.sh start >> $HOME/shild-py/runtime/boot_start.log 2>&1
+```
+
+### Saved per-network settings
+
+Plain Limnoria saves a per-network value (a back channel, `silence.quietCapable`, ...) only if
+something read it since the bot started, so an unread one disappears after a restart. Shild
+prevents this for every loaded plugin (`plugins/Shild/keepsettings.py`): before each save it
+creates every value found in the config file. It cannot bring back a value that is already gone.
 
 ### Warn-tier silence (`silence.*`)
 
@@ -536,3 +565,23 @@ history behind that rule.
 | `budget.json` | Persisted daily/lifetime lookup-quota counters. |
 | `shild_ban_ids.json` | Persisted counter for the `[ID: N]` shown in every real kick message. |
 | `models/shild_v2.npz` | The trained classifier artifact. |
+
+## Devin second opinion (advice only)
+
+With `plugins.Shild.devin.enabled True`, a join that the classifier is unsure
+about, from a host whose checks found something, is also sent to the Devin CLI
+(nick, ident, host, channel and check results; no message text -- this leaves
+your machine). The answer appears as `[devin-advice]` in the relay channel and
+in `data/devin_advice.jsonl`. It never bans, silences or changes a decision.
+Devin runs with all tools denied (`shildml/devin.py`). Limits:
+`devin.maxPerHour`, `devin.maxPerDay`. Requires `~/.local/bin/devin`, logged in.
+
+## Keeping the local lists current
+
+Neither script schedules itself. Crontab lines (blocklists daily, GeoIP monthly); both files are
+picked up without a restart:
+
+```
+40 3 * * * cd $HOME/shild-py && .venv/bin/python scripts/update_blocklists.py >> runtime/list_updates.log 2>&1
+50 3 2 * * cd $HOME/shild-py && .venv/bin/python scripts/update_geoip_db.py >> runtime/list_updates.log 2>&1
+```

@@ -33,32 +33,32 @@ try:
 except ImportError:  # pragma: no cover -- optional dependency, see pyproject.toml
     maxminddb = None
 
-_readers: dict[str, object] = {}
-_load_failed: set[str] = set()
+# db_path -> (file mtime, reader or None if that version failed to open)
+_readers: dict[str, tuple[float, object]] = {}
 
 
 def _get_reader(db_path: str):
-    """Opens (and caches) an mmdb Reader for db_path. Returns None -- and
-    remembers not to retry -- if the package isn't installed, the file
-    doesn't exist yet, or it fails to parse. Retried again only if the
-    module is reloaded (matches the rest of this codebase's "@reload
-    Shild doesn't re-import shildml/third-party state" behavior).
+    """Opens (and caches) an mmdb Reader for db_path, reopening it when the
+    file changes so update_geoip_db.py needs no restart. Returns None if the
+    package isn't installed, the file doesn't exist, or this version of it
+    fails to parse (not retried until it changes).
     """
-    if maxminddb is None or db_path in _load_failed:
+    if maxminddb is None:
         return None
-    reader = _readers.get(db_path)
-    if reader is not None:
-        return reader
-    if not Path(db_path).is_file():
-        _load_failed.add(db_path)
+    try:
+        mtime = Path(db_path).stat().st_mtime
+    except OSError:
         return None
+    cached = _readers.get(db_path)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
     try:
         reader = maxminddb.open_database(db_path)
     except Exception:
         log.warning("GeoIP: failed to open local database at %s", db_path, exc_info=True)
-        _load_failed.add(db_path)
-        return None
-    _readers[db_path] = reader
+        reader = None
+    # The old reader is left for garbage collection; a lookup may still use it.
+    _readers[db_path] = (mtime, reader)
     return reader
 
 
@@ -86,11 +86,10 @@ def lookup_country(ip: str, db_path: str) -> Optional[str]:
 
 
 def reset_cache() -> None:
-    """Test-only: drop cached readers/failure memory so a test can point
+    """Test-only: drop cached readers so a test can point
     at a fresh path without a previous test's state leaking in -- same
     class of cross-test leak this codebase has hit repeatedly for
     registry values (see CLAUDE.md), just for this module's own
     process-level cache instead.
     """
     _readers.clear()
-    _load_failed.clear()

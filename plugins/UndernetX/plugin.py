@@ -30,6 +30,7 @@
 
 import time
 
+import supybot.conf as conf
 import supybot.log as log
 import supybot.ircmsgs as ircmsgs
 import supybot.utils as utils
@@ -89,6 +90,9 @@ class UndernetX(callbacks.Plugin):
         # _cancel_login_retries's own docstring for why the network is
         # tracked alongside each event.
         self._login_retry_events = set()
+        # shild-py addition (2026-12-04): names of the per-network
+        # nick-regain timers, cancelled in die() like the retry events.
+        self._nick_regain_events = set()
         # shild-py addition (2026-08-14): re-identify immediately if this
         # __init__ is running because of a MID-SESSION "@reload
         # UndernetX", not a fresh cold start. A reload recreates this
@@ -104,6 +108,7 @@ class UndernetX(callbacks.Plugin):
         # is empty at a genuine fresh connect (ISUPPORT hasn't arrived
         # yet), so this is a no-op there -- do376 handles that case, same
         # as before this existed.
+        self._start_nick_regain(irc)
         if irc.state.supported.get("NETWORK", "") == "UnderNet":
             if self.registryValue("auth.username") and self.registryValue("auth.password"):
                 self._cancel_login_retries(irc.network)
@@ -300,6 +305,7 @@ class UndernetX(callbacks.Plugin):
 
     def do376(self, irc, msg):
         """Watch for the MOTD and login if we can"""
+        self._start_nick_regain(irc)
         if irc.state.supported.get("NETWORK", "") == "UnderNet":
             if self.registryValue("auth.username") and self.registryValue(
                 "auth.password"
@@ -313,6 +319,66 @@ class UndernetX(callbacks.Plugin):
             self._schedule_login_retry(irc, 1)
 
     do422 = do377 = do376
+
+    # ---- nick regain (shild-py, 2026-12-04) ----
+    #
+    # After a ping timeout or net split the bot reconnects while its old
+    # connection still holds the nick, so it takes an alternate (shild`)
+    # and never switches back: Limnoria only retries a nick when the
+    # holder CHANGES nick, never when it quits, and Services (NickServ)
+    # does not apply on Undernet. Undernet has no nick registration, so
+    # the only tool is to ask for the nick again. The same retry covers
+    # every other network too (found 2026-12-04: a blip made the bot
+    # reconnect to Libera as shild` and stay there for 20 minutes).
+
+    def _wanted_nick(self, network: str) -> str:
+        return conf.supybot.networks.get(network).nick() or conf.supybot.nick()
+
+    def _regain_nick(self, irc, why: str, *, quiet: bool = False) -> None:
+        if not self.registryValue("nick.regainEnabled"):
+            return
+        if not irc.afterConnect:
+            return
+        wanted = self._wanted_nick(irc.network)
+        if not wanted or ircutils.strEqual(wanted, irc.nick):
+            return
+        # A refusal (433) after connecting is ignored by Limnoria's core,
+        # so asking again is harmless.
+        (log.debug if quiet else log.info)(
+            "UndernetX: asking for nick %s on %s (%s)", wanted, irc.network, why)
+        irc.sendMsg(ircmsgs.nick(wanted))
+
+    def _start_nick_regain(self, irc) -> None:
+        network = irc.network
+        name = f"undernetx-nickregain-{id(self)}-{network}"
+        if name in self._nick_regain_events:
+            try:
+                schedule.removeEvent(name)
+            except KeyError:
+                pass
+            self._nick_regain_events.discard(name)
+        if not self.registryValue("nick.regainEnabled"):
+            return
+
+        def _tick():
+            live = world.getIrc(network)
+            if live is not None:
+                self._regain_nick(live, "timer", quiet=True)
+
+        schedule.addPeriodicEvent(
+            _tick, self.registryValue("nick.regainIntervalSecs"), name=name, now=False)
+        self._nick_regain_events.add(name)
+
+    def doQuit(self, irc, msg):
+        if ircutils.strEqual(msg.nick, self._wanted_nick(irc.network)):
+            self._regain_nick(irc, "holder quit")
+
+    def doNick(self, irc, msg):
+        # msg.nick is the OLD nick: the holder moved away from ours.
+        wanted = self._wanted_nick(irc.network)
+        if ircutils.strEqual(msg.nick, wanted) and not ircutils.strEqual(
+                msg.args[0], wanted):
+            self._regain_nick(irc, "holder changed nick")
 
     # Similar to Services->Identify
     def login(self, irc, msg, args):
@@ -1006,6 +1072,12 @@ class UndernetX(callbacks.Plugin):
             except KeyError:
                 pass
         self._login_retry_events.clear()
+        for name in list(self._nick_regain_events):
+            try:
+                schedule.removeEvent(name)
+            except KeyError:
+                pass
+        self._nick_regain_events.clear()
         self.__parent.die()
 
 

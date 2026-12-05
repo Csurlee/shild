@@ -137,21 +137,24 @@ else (see that module's docstring).
 from __future__ import annotations
 
 import itertools
+import threading
 import time
 from pathlib import Path
 from typing import Optional
 
-from supybot import callbacks, conf, ircdb, ircmsgs, ircutils, log, schedule, world
+from supybot import callbacks, conf, ircdb, ircmsgs, ircutils, log, registry, schedule, world
 from supybot.commands import wrap, additional
 from supybot.commands import any as anyArgs
 
 from shildml.schema import write_jsonl_line
+from shildml.unbans import UnbanQueue
 
 from . import enforcement
 from . import heuristics
 from . import hostbans
 from . import matcher
 from . import mojibake
+from . import termpreview
 from . import terms as termstore
 
 # Same IRC line-length safety net added to Shild this session --
@@ -209,12 +212,15 @@ def _run_scheduled_black_sweep(term_id: int) -> None:
 # the JSONL log, spamguardstatus).
 _HEURISTIC_IDS = {"flood": -1, "hilight": -2, "caps": -3, "mojibake": -4, "raid": -5,
                    "host_history": -6, "group_flood": -7, "clone_scan": -8,
-                   "repeat_chars": -9}
+                   "repeat_chars": -9, "host_watch": -10}
 
 
 def _heuristic_term(category: str, text: str) -> termstore.Term:
     return termstore.Term(id=_HEURISTIC_IDS[category], category=category, text=text,
                            added_by="builtin", added_at=0.0)
+
+
+_RECENT_BAN_SECS = 120.0
 
 
 class SpamGuard(callbacks.Plugin):
@@ -255,6 +261,10 @@ class SpamGuard(callbacks.Plugin):
         # _prune_recent_group_messages and only populated at all while
         # groupFloodEnabled is on somewhere.
         self._recent_group_messages: dict[tuple[str, str], list[tuple[float, str]]] = {}
+        # protection.ignoreHosts is written from the HTTP thread (the
+        # web panel) as well as @config; the lock closes the lost-update
+        # race between a read-modify-write on each side.
+        self._ignore_hosts_lock = threading.Lock()
         # (network, channel, host) -> last time this clone cluster was
         # reported, for the clone-scan heuristic (2026-08-22). Stamped
         # on REPORT (not just successful enforcement) -- see
@@ -269,7 +279,12 @@ class SpamGuard(callbacks.Plugin):
         # this exists at all.
         self._no_action_relay_seen: dict[tuple[str, str, str, str, str], float] = {}
         self._stats = {"messages": 0, "matches": 0, "enforced": 0}
-        self._pending_unbans: dict[str, None] = {}
+        self._unbans = UnbanQueue(
+            self.registryValue("pendingUnbansPath"), "spamguard-unban",
+            lift=self._lift_ban, add_event=schedule.addEvent,
+            remove_event=schedule.removeEvent,
+            warn=lambda text: log.warning("SpamGuard: %s", text))
+        self._unbans.restore()
 
         self._terms = termstore.TermStore(self.registryValue("termsPath"))
         self._migrate_legacy_registry_terms()
@@ -278,6 +293,9 @@ class SpamGuard(callbacks.Plugin):
         # own module docstring. Recording is always on; only the real
         # auto-reban action is gated (hostBanAutoRebanEnabled).
         self._host_bans = hostbans.HostBanStore(self.registryValue("hostBansPath"))
+        # (network, channel, host) -> time of the last real ban, so Shild
+        # can tell that a join was already dealt with (recently_banned).
+        self._recent_bans: dict[tuple[str, str, str], float] = {}
         self._host_ban_prune_event_name = f"spamguard-hostban-prune-{id(self)}"
         schedule.addPeriodicEvent(
             self._prune_host_bans,
@@ -332,6 +350,15 @@ class SpamGuard(callbacks.Plugin):
             current = self.registryValue("relayChannel", network=network)
             if current:
                 self.setRegistryValue("relayChannel", current, network=network)
+            # A quiet channel's switch may not be read for hours, and an
+            # unread value can be dropped on write-back the same way.
+            try:
+                channels = conf.supybot.networks.get(network).channels()
+            except registry.NonExistentRegistryEntry:
+                continue
+            for channel in channels:
+                if self.registryValue("enabled", channel, network):
+                    self.setRegistryValue("enabled", True, channel, network)
 
     def _migrate_legacy_registry_terms(self) -> None:
         """One-time migration from the old flat config-registry lists
@@ -366,12 +393,27 @@ class SpamGuard(callbacks.Plugin):
                 if text.strip() and self._terms.find_by_text(category, text) is None:
                     self._terms.add(category, text, added_by="migration")
 
+    def recently_banned(self, network, channel, host) -> bool:
+        """Whether SpamGuard really banned this host here moments ago."""
+        ts = self._recent_bans.get((network, channel.lower(), host.lower()))
+        return ts is not None and time.time() - ts <= _RECENT_BAN_SECS
+
+    def _lift_ban(self, record) -> bool:
+        """Send one due unban. False = not possible yet, retry later."""
+        live_irc = world.getIrc(record["network"])
+        if live_irc is None:
+            return False
+        channel, mask = record["channel"], record["mask"]
+        if record["via"] == "x":
+            x_cb = live_irc.getCallback("UndernetX")
+            return x_cb is not None and bool(x_cb.unban_via_x(live_irc, channel, mask))
+        if not enforcement.is_opped(live_irc, channel):
+            return False
+        enforcement.unban(live_irc, channel, mask)
+        return True
+
     def die(self):
-        for event_name in list(self._pending_unbans):
-            try:
-                schedule.removeEvent(event_name)
-            except KeyError:
-                pass
+        self._unbans.stop()
         try:
             schedule.removeEvent(self._host_ban_prune_event_name)
         except KeyError:
@@ -579,10 +621,37 @@ class SpamGuard(callbacks.Plugin):
             record = self._host_bans.get(host, now=now, retention_secs=retention)
             if record is not None and (ident or "").startswith("~"):
                 term = _heuristic_term("host_history", host)
+                # Names who is being kicked now; replaying the stored
+                # message would show the nick from the first conviction.
+                reason = (f'SpamGuard: repeat ban - {nick}!{ident}@{host} - this host was '
+                          f'banned before for "{record.term_text}" - [id: {record.term_id}]')
                 self._handle_match(irc, msg, channel, nick, ident, host, term,
                                     field="host_history", require_join_window=False,
-                                    override_kick_reason=record.kick_reason)
+                                    override_kick_reason=reason)
                 return
+
+        # Watch mode (2026-12-04): a host convicted anywhere (the store is
+        # shared by every network) is announced when it joins here. Never
+        # acts; the chain below still runs. Reached only when the reban
+        # above did not fire.
+        if host and self.registryValue("hostBanWatchEnabled"):
+            record = self._host_bans.get(
+                host, now=now,
+                retention_secs=self.registryValue("hostBanRetentionDays") * 86400)
+            if record is not None:
+                where = (f"{record.network}/{record.channel}"
+                         if record.network else "an earlier channel")
+                term = _heuristic_term("host_watch", host)
+                self._log(network=irc.network, channel=channel, nick=nick, ident=ident,
+                           host=host, term=term, field="host_watch",
+                           outcome="host-watch")
+                self._relay_throttled(
+                    irc, network=irc.network, channel=channel, host=host,
+                    field="host_watch", outcome="host-watch",
+                    text=f"[spamguard] watching {nick} ({ident}@{host}) in "
+                         f"{irc.network}/{channel}: this host was banned before in "
+                         f"{where} for '{record.term_text}' [id:{record.term_id}] "
+                         f"-- not acted on")
 
         # "black" is checked first among the term-matching categories
         # (after the persisted host-ban history above, which needs no
@@ -938,9 +1007,8 @@ class SpamGuard(callbacks.Plugin):
 
         override_kick_reason (2026-08-22): set only by the persisted
         host-ban-history reban path in doJoin -- when given, _enforce()
-        reuses this exact string instead of building a fresh one from
-        protection.kickReason, so a rejoin from a known-bad host shows
-        the SAME kick message the original conviction did.
+        uses this string instead of building one from
+        protection.kickReason.
         """
         self._stats["matches"] += 1
         network = irc.network
@@ -964,6 +1032,11 @@ class SpamGuard(callbacks.Plugin):
                          f"outside join window -- not acted on")
                 return
 
+        if self._is_ignored_host(host):
+            self._log(network=network, channel=channel, nick=nick, ident=ident,
+                       host=host, term=term, field=field, outcome="ignored-host")
+            return
+
         if self._is_exempt(irc, channel, msg):
             self._log(network=network, channel=channel, nick=nick, ident=ident,
                        host=host, term=term, field=field, outcome="exempt")
@@ -984,6 +1057,17 @@ class SpamGuard(callbacks.Plugin):
                 text=f"[spamguard] would kban {nick} ({ident}@{host}) in "
                      f"{network}/{channel} for {field} '{term.text}' [id:{term.id}] "
                      f"-- killSwitch is on")
+            return
+
+        if self._observe_only(network, channel):
+            self._log(network=network, channel=channel, nick=nick, ident=ident,
+                       host=host, term=term, field=field, outcome="observe-only")
+            self._relay_throttled(
+                irc, network=network, channel=channel, host=host, field=field,
+                outcome="observe-only",
+                text=f"[spamguard] would kban {nick} ({ident}@{host}) in "
+                     f"{network}/{channel} for {field} '{term.text}' [id:{term.id}] "
+                     f"-- observe-only channel")
             return
 
         xcb = None
@@ -1021,6 +1105,43 @@ class SpamGuard(callbacks.Plugin):
 
         self._enforce(irc, network, channel, nick, ident, host, term, field, xcb=xcb,
                       override_kick_reason=override_kick_reason)
+
+    def _is_ignored_host(self, host: str) -> bool:
+        if not host:
+            return False
+        wanted = host.lower()
+        return any(entry.lower() == wanted
+                   for entry in self.registryValue("protection.ignoreHosts"))
+
+    def web_add_ignore(self, host: str):
+        """Same contract as Shild.web_add_ignore: (ok, flash_code), host
+        or IP only, safe on the HTTP thread (touches no IRC state)."""
+        host = (host or "").strip()
+        # '/' admits a services cloak (user/aop); a plain nick has none of
+        # the three characters.
+        if not host or not ("." in host or ":" in host or "/" in host):
+            return False, "ignore_needs_host"
+        with self._ignore_hosts_lock:
+            if not self._is_ignored_host(host):
+                hosts = self.registryValue("protection.ignoreHosts")
+                self.setRegistryValue("protection.ignoreHosts", sorted(hosts + [host]))
+        return True, "ignore_added"
+
+    def web_remove_ignore(self, host: str):
+        host = (host or "").strip()
+        with self._ignore_hosts_lock:
+            hosts = self.registryValue("protection.ignoreHosts")
+            matched = [h for h in hosts if h.lower() == host.lower()]
+            if not matched:
+                return False, "ignore_not_found"
+            self.setRegistryValue(
+                "protection.ignoreHosts", sorted(h for h in hosts if h not in matched))
+        return True, "ignore_removed"
+
+    def _observe_only(self, network: str, channel: str) -> bool:
+        wanted = ircutils.toLower(f"{network}/{channel}")
+        return any(ircutils.toLower(entry) == wanted
+                   for entry in self.registryValue("protection.observeOnlyChannels"))
 
     def _x_fallback(self, irc, channel):
         """The live UndernetX plugin instance iff X-routed enforcement
@@ -1227,9 +1348,8 @@ class SpamGuard(callbacks.Plugin):
         mask = enforcement.ban_mask(field, nick, ident, host)
         if override_kick_reason is not None:
             # 2026-08-22: the persisted host-ban-history reban path --
-            # reuse the ORIGINAL conviction's kick message verbatim,
-            # rather than building a fresh one below (there's no live
-            # term match to build one from anyway).
+            # the caller built a "repeat ban" message; there is no live
+            # term match to build one from below.
             kick_reason = override_kick_reason
         else:
             default_reason = self.registryValue("protection.kickReason")
@@ -1269,29 +1389,12 @@ class SpamGuard(callbacks.Plugin):
             return
 
         unban_at = time.time() + duration
-        event_name = f"spamguard-unban-{id(self)}-{network}-{channel}-{mask}-{unban_at}"
-
-        def _do_unban():
-            self._pending_unbans.pop(event_name, None)
-            live_irc = world.getIrc(network)
-            if live_irc is None:
-                return
-            try:
-                if via == "x":
-                    x_cb = live_irc.getCallback("UndernetX")
-                    if x_cb is None:
-                        log.warning("SpamGuard: UndernetX no longer loaded; cannot "
-                                    "lift X ban %s in %s/%s", mask, network, channel)
-                        return
-                    x_cb.unban_via_x(live_irc, channel, mask)
-                else:
-                    enforcement.unban(live_irc, channel, mask)
-            except Exception:
-                log.exception("SpamGuard: failed to auto-unban %s in %s/%s",
-                               mask, network, channel)
-
-        self._pending_unbans[event_name] = None
-        schedule.addEvent(_do_unban, unban_at, name=event_name)
+        self._unbans.add(network, channel, mask, via, unban_at)
+        now = time.time()
+        for key, ts in list(self._recent_bans.items()):
+            if now - ts > _RECENT_BAN_SECS:
+                self._recent_bans.pop(key, None)
+        self._recent_bans[(network, channel.lower(), host.lower())] = now
 
         # Persisted host-ban history (2026-08-22): only for a HOST-based
         # mask (never ident/nick, which already target something
@@ -1306,7 +1409,8 @@ class SpamGuard(callbacks.Plugin):
                 self._host_bans.touch(host, now=time.time())
             else:
                 self._host_bans.record(host, kick_reason, term.id, term.text, field,
-                                        now=time.time())
+                                        now=time.time(), network=network,
+                                        channel=channel)
 
         self._stats["enforced"] += 1
         self._log(network=network, channel=channel, nick=nick, ident=ident,
@@ -1333,7 +1437,7 @@ class SpamGuard(callbacks.Plugin):
             f"matches={self._stats['matches']} enforced={self._stats['enforced']} | "
             f"protection: killSwitch="
             f"{'ON (safe)' if self.registryValue('protection.killSwitch') else 'OFF (live)'} "
-            f"pending_unbans={len(self._pending_unbans)} | "
+            f"pending_unbans={len(self._unbans)} | "
             f"content: words={counts['word']} phrases={counts['phrase']} "
             f"patterns={counts['pattern']}"
             + (f" ({len(self._matcher_skipped)} invalid, skipped)" if self._matcher_skipped else "")
@@ -1427,11 +1531,31 @@ class SpamGuard(callbacks.Plugin):
         for r in records[:20]:
             live = "active" if r.last_seen_at + retention >= now else "expired"
             age_days = (now - r.last_seen_at) / 86400
-            lines.append(f"{r.host} ({r.field} '{r.term_text}' [id:{r.term_id}], "
+            origin = f", from {r.network}/{r.channel}" if r.network else ""
+            lines.append(f"{r.host} ({r.field} '{r.term_text}' [id:{r.term_id}]{origin}, "
                           f"hits={r.hit_count}, last seen {age_days:.1f}d ago, {live})")
         suffix = "" if len(records) <= 20 else f" (+{len(records) - 20} more)"
         irc.reply(f"{len(records)} host-ban record(s): " + "  ".join(lines) + suffix)
     spamguardhostbans = wrap(spamguardhostbans, ["owner"])
+
+    def web_hostbans(self) -> list:
+        """Every persisted host-ban record as plain dicts, newest first, for
+        the web panel. Read-only; safe on the HTTP thread (HostBanStore only
+        reads its in-memory dict)."""
+        retention = self.registryValue("hostBanRetentionDays") * 86400
+        now = time.time()
+        out = []
+        for r in self._host_bans.all():
+            d = r.to_dict()
+            d["active"] = r.last_seen_at + retention >= now
+            out.append(d)
+        return out
+
+    def web_remove_hostban(self, host: str):
+        """(ok, flash_code) like the other web_ methods."""
+        if self._host_bans.remove((host or "").strip()):
+            return True, "hostban_removed"
+        return False, "hostban_not_found"
 
     def spamguardhostbansremove(self, irc, msg, args, host):
         """<host or IP>
@@ -1615,6 +1739,12 @@ class SpamGuard(callbacks.Plugin):
         thread directly."""
         return self._terms.all()
 
+    def web_preview_term(self, category: str, text: str, root, days: int = 7):
+        """What a term would have hit in the last `days` days of
+        ChannelLogger logs under `root` (termpreview.Result). Read-only and
+        safe on the HTTP thread: it touches files only, no IRC state."""
+        return termpreview.preview(category, text, root, days=days)
+
     def web_add_term(self, category: str, text: str, added_by: str):
         """`category` must be one of the 6 IRC-facing categories (module-
         level _CATEGORIES) -- reuses _apply_term_add so the web and IRC
@@ -1624,10 +1754,14 @@ class SpamGuard(callbacks.Plugin):
         this method itself runs on the HTTP thread and _apply_term_add's
         OWN inline sweep call would touch irc.state directly, which is
         unsafe from here (see plugins/WebPanel/controls.py's module
-        docstring for the general reasoning). Returns (ok, flash_code) --
-        flash_code is ALWAYS a plugins/WebPanel/controls.FLASH key."""
+        docstring for the general reasoning). Returns (ok, flash_code,
+        term_id) -- flash_code is ALWAYS a plugins/WebPanel/controls.FLASH
+        key; term_id is the added (or, for a duplicate, the existing)
+        term's permanent id, or None when the add was rejected. The id
+        lets the panel's IRC announcement name the term without ever
+        repeating its text (see plugins/WebPanel/announce.py)."""
         if category not in _CATEGORIES:
-            return False, "invalid_input"
+            return False, "invalid_input", None
         if category == "black":
             # Bypass _apply_term_add's own inline _sweep_black_term call
             # entirely (that call is only safe on the main IRC thread) --
@@ -1636,25 +1770,29 @@ class SpamGuard(callbacks.Plugin):
             existing = self._terms.find_by_text(store_category, text)
             if existing is not None:
                 self._rebuild_matchers()
-                return True, "term_add_duplicate"
+                return True, "term_add_duplicate", existing.id
             added = self._terms.add(store_category, text, added_by=added_by)
             self._rebuild_matchers()
             self.sweep_black_term_by_id(added.id)
-            return True, "term_added"
+            return True, "term_added", added.id
 
         outcome, payload, _sweep_hits = self._apply_term_add(category, text, added_by)
         self._rebuild_matchers()
         if outcome == "rejected":
-            return False, "invalid_input"
+            return False, "invalid_input", None
         if outcome == "duplicate":
-            return True, "term_add_duplicate"
-        return True, "term_added"
+            return True, "term_add_duplicate", payload.id
+        return True, "term_added", payload.id
 
-    def web_remove_term_by_id(self, term_id: int) -> bool:
+    def web_remove_term_by_id(self, term_id: int):
+        """Returns the removed Term, or None when no term has that id --
+        the caller needs the term's category for the audit/announcement
+        record (plugins/WebPanel/http.py), which a bare bool couldn't
+        provide."""
         removed = self._terms.remove(term_id)
         if removed is not None:
             self._rebuild_matchers()
-        return removed is not None
+        return removed
 
     def sweep_black_term_by_id(self, term_id: int) -> None:
         """Fire-and-forget: schedules _run_scheduled_black_sweep (module-

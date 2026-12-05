@@ -87,9 +87,12 @@ def analyze(path: str) -> dict:
             if not ev.get("checks_run") and not ev.get("cloak"):
                 evidence_signal_counts["no_evidence_available"] += 1
 
-    escalations_full = rule_counts.get("evidence_corroborated_escalation", 0)
     escalations_capped = rule_counts.get("evidence_corroborated_escalation_soft_capped", 0)
-    escalations = escalations_full + escalations_capped
+    # Every rule with this prefix makes a verdict stricter. Counting them by
+    # name missed the secondary-rank and extreme-evidence rules, which were
+    # then reported as downgrades (found 2026-12-04 on the live panel).
+    escalations = sum(count for rule, count in rule_counts.items()
+                      if rule.startswith("evidence_corroborated_escalation"))
     downgrades_soft_capped = rule_counts.get("soft_evidence_only", 0)
     downgrades = gated - escalations
 

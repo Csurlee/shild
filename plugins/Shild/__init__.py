@@ -6,7 +6,7 @@ observes and logs decisions, never acts; no moderation commands yet).
 import supybot
 from supybot import world
 
-__version__ = "1.14"
+__version__ = "1.15"
 __author__ = supybot.authors.unknown
 __contributors__ = {}
 __url__ = "https://github.com/Csurlee/shild"
@@ -26,6 +26,7 @@ from . import proxyscan
 from . import enforcement
 from . import collector
 from . import decision_cache
+from . import keepsettings
 from . import config
 from . import plugin
 from importlib import reload
@@ -41,6 +42,7 @@ reload(proxyscan)
 reload(enforcement)
 reload(collector)
 reload(decision_cache)
+reload(keepsettings)
 reload(config)
 reload(plugin)
 
