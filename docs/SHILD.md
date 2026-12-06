@@ -612,6 +612,10 @@ Alerts and `/check` also show what the IP checks found, and for a warn or ban
 verdict an estimate of which part (nick, ident, host or behaviour) pushed the
 classifier there.
 
+`/pause 2h` (or `/pause` until `/resume`) and `/quiet 23:00-07:00` (`/quiet off`) stop alerts
+for a while or every night, by server time. Held alerts are kept, `/pending` shows them, and one note
+says how many waited. The bot keeps deciding and logging as usual.
+
 Unanswered alerts are kept for 7 days, across restarts; `/pending` sends the
 newest five again.
 

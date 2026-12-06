@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import math
 import os
 import threading
 import time
@@ -89,7 +90,12 @@ class TelegramAlerter:
         self._texts: dict[str, tuple] = {}
         self._pending_lock = threading.Lock()
         self.store_path = store_path
+        self.state_path = f"{store_path}.state" if store_path else None
+        self._paused_until = None  # None, a time, or math.inf (until /resume)
+        self._quiet = None         # (start, end) minutes after midnight
+        self._held: set = set()    # alert ids kept back while muted
         self._load()
+        self._load_state()
         self._sent_ts: list[float] = []
         self._rate_lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -117,6 +123,112 @@ class TelegramAlerter:
         except Exception as e:  # noqa: BLE001 -- a bad file must not stop the bot
             log.warning("Shild telegram: pending alerts not loaded: %s",
                         type(e).__name__)
+
+    # ---- pause and quiet hours (ISC-56/57) ----
+
+    def _load_state(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            with open(self.state_path, encoding="utf-8") as handle:
+                saved = json.load(handle)
+            until = saved.get("paused_until")
+            self._paused_until = math.inf if until == "forever" else until
+            quiet = saved.get("quiet")
+            self._quiet = tuple(quiet) if quiet else None
+            self._held = set(saved.get("held") or [])
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            log.warning("Shild telegram: pause state not loaded: %s", type(e).__name__)
+
+    def _save_state(self) -> None:
+        """Call with _pending_lock held."""
+        if not self.state_path:
+            return
+        until = self._paused_until
+        try:
+            tmp = f"{self.state_path}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"paused_until": "forever" if until == math.inf else until,
+                           "quiet": list(self._quiet) if self._quiet else None,
+                           "held": sorted(self._held)}, handle)
+            os.replace(tmp, self.state_path)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Shild telegram: pause state not saved: %s", type(e).__name__)
+
+    def muted(self, now: Optional[float] = None) -> bool:
+        now = time.time() if now is None else now
+        if self._paused_until is not None and now < self._paused_until:
+            return True
+        return telegram_commands.in_quiet(self._quiet, now)
+
+    def _flush_held(self) -> None:
+        """When muting ends, one short note instead of a flood."""
+        if self.muted():
+            return
+        with self._pending_lock:
+            if self._paused_until is not None and time.time() >= self._paused_until:
+                self._paused_until = None
+            waiting = [i for i in self._held if i in self._pending]
+            if not self._held:
+                return
+            self._held = set()
+            self._save_state()
+        if waiting:
+            self._send_later("sendMessage", {
+                "chat_id": self.chat_id,
+                "text": f"{len(waiting)} alert(s) waited while messages were off. "
+                        "Send /pending to see them."})
+
+    def _mute_command(self, command: str, argument: str) -> str:
+        argument = argument.strip()
+        now = time.time()
+        if command == "/resume":
+            with self._pending_lock:
+                self._paused_until = None
+                self._save_state()
+            self._flush_held()
+            return "Alerts are on again." + self._quiet_note()
+        if command == "/pause":
+            if argument:
+                seconds = telegram_commands.parse_duration(argument)
+                if seconds is None:
+                    return "Use: /pause 30m, /pause 2h, /pause 1d (up to 30 days), or /pause for no time limit."
+                until = now + seconds
+                text = "Alerts paused until " + time.strftime("%d.%m %H:%M", time.localtime(until)) + " (server time)."
+            else:
+                until = math.inf
+                text = "Alerts paused until you send /resume."
+            with self._pending_lock:
+                self._paused_until = until
+                self._save_state()
+            return text + " Alerts are kept: /pending shows them."
+        # /quiet
+        if argument.lower() in ("off", "none", "clear"):
+            with self._pending_lock:
+                self._quiet = None
+                self._save_state()
+            self._flush_held()
+            return "Quiet hours are off."
+        if not argument:
+            return self._quiet_note().strip() or "No quiet hours. Use /quiet 23:00-07:00."
+        window = telegram_commands.parse_quiet(argument)
+        if window is None:
+            return "Use: /quiet 23:00-07:00 (server time), or /quiet off."
+        with self._pending_lock:
+            self._quiet = window
+            self._save_state()
+        return (f"No alerts between {telegram_commands.clock(window[0])} and "
+                f"{telegram_commands.clock(window[1])} every day (server time). "
+                "Alerts are kept: /pending shows them.")
+
+    def _quiet_note(self) -> str:
+        if not self._quiet:
+            return ""
+        return (f" Quiet hours: {telegram_commands.clock(self._quiet[0])}-"
+                f"{telegram_commands.clock(self._quiet[1])}.")
 
     def _save(self) -> None:
         """Call with _pending_lock held."""
@@ -205,16 +317,23 @@ class TelegramAlerter:
         now = time.time()
         with self._rate_lock:
             self._sent_ts = [t for t in self._sent_ts if now - t < 3600.0]
-            if len(self._sent_ts) >= self.max_per_hour:
+            if len(self._sent_ts) >= self.max_per_hour and not self.muted(now):
                 return False
-            self._sent_ts.append(now)
+            if not self.muted(now):
+                self._sent_ts.append(now)
         if self._loop is None or self._out_q is None:
             return False
         alert_id = f"{int(now)}-{next(self._ids)}"
+        muted = self.muted(now)
         with self._pending_lock:
             self._pending[alert_id] = review
             self._texts[alert_id] = (now, text)
+            if muted:
+                self._held.add(alert_id)
+                self._save_state()
             self._save()
+        if muted:
+            return True  # kept for /pending; nothing is sent until muting ends
         try:
             self._loop.call_soon_threadsafe(
                 self._out_q.put_nowait,
@@ -273,6 +392,7 @@ class TelegramAlerter:
         backoff = 1.0
         while not self._stopping.is_set():
             try:
+                self._flush_held()
                 offset = await self._poll_once(session, offset)
                 backoff = 1.0
             except asyncio.CancelledError:
@@ -380,6 +500,11 @@ class TelegramAlerter:
         command = words[0].split("@", 1)[0].lower()
         if command == "/pending":
             self._send_pending()
+            return
+        if command in ("/pause", "/resume", "/quiet"):
+            self._send_later("sendMessage", {
+                "chat_id": self.chat_id,
+                "text": self._mute_command(command, words[1] if len(words) > 1 else "")})
             return
         try:
             reply = self.on_command(command, words[1] if len(words) > 1 else "")

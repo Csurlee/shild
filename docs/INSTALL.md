@@ -417,7 +417,7 @@ reload Shild
 - Each alert shows what the IP checks found and, for a warn or ban verdict, an estimate of which part (nick, ident, host, behaviour) pushed the classifier.
 - After a press the buttons go away and your answer is shown. Unanswered alerts still work after a restart; `/pending` sends them again.
 - At most `plugins.Shild.telegram.maxPerHour` alerts an hour (default 20).
-- Commands in that chat, read-only: `/status`, `/last`, `/check <nick>`, `/pending`.
+- Commands in that chat, read-only: `/status`, `/last`, `/check <nick>`, `/pending`, `/pause`, `/resume`, `/quiet`.
 - Nicks and hosts are sent to Telegram. Message text is not.
 
 ### Probation for doubtful newcomers

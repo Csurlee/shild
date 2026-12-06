@@ -441,3 +441,83 @@ def test_the_warn_button_saves_warn():
     alerter._pending["1-1"] = {"nick": "x"}
     alerter._dispatch_update(_update("424242", "s:w:1-1"))
     assert [verdict for _, verdict, _ in seen] == ["warn"]
+
+
+# ---- pause and quiet hours (ISC-56/57) ----
+
+def test_duration_and_window_parsing():
+    from plugins.Shild import telegram_commands as c
+    assert c.parse_duration("30m") == 1800 and c.parse_duration("2h") == 7200
+    assert c.parse_duration("1d") == 86400 and c.parse_duration("45") == 2700
+    assert c.parse_duration("0") is None and c.parse_duration("soon") is None
+    assert c.parse_duration("99d") is None
+    assert c.parse_quiet("23:00-07:00") == (1380, 420)
+    assert c.parse_quiet("25:00-07:00") is None and c.parse_quiet("07:00-07:00") is None
+
+
+def test_quiet_window_crosses_midnight():
+    import time as t
+    from plugins.Shild import telegram_commands as c
+    at = lambda h, m: t.mktime((2026, 12, 6, h, m, 0, 0, 0, -1))
+    quiet = (23 * 60, 7 * 60)
+    assert c.in_quiet(quiet, at(23, 30)) and c.in_quiet(quiet, at(3, 0))
+    assert not c.in_quiet(quiet, at(7, 0)) and not c.in_quiet(quiet, at(12, 0))
+    assert not c.in_quiet(None, at(3, 0))
+
+
+def _muting_alerter(tmp_path):
+    a = _alerter(store_path=str(tmp_path / "pending.json"))
+    a._api = FakeAPI()
+    sent = []
+    a._send_later = lambda method, payload: sent.append(payload)
+    return a, sent
+
+
+def test_paused_alerts_are_held_not_sent_and_resume_says_how_many(tmp_path):
+    a, sent = _muting_alerter(tmp_path)
+    a.start()
+    try:
+        assert "paused" in a._mute_command("/pause", "2h")
+        assert a.muted()
+        assert a.alert({"nick": "n1"}, "held one")
+        time.sleep(0.2)
+        assert a._api.sent_messages == []          # nothing went out
+        assert len(a._pending) == 1                # but it is kept for /pending
+        assert "on again" in a._mute_command("/resume", "")
+        assert not a.muted()
+        assert any("1 alert(s) waited" in p["text"] for p in sent)
+        assert a.alert({"nick": "n2"}, "live one")  # sending works again
+        deadline = time.time() + 5
+        while not a._api.sent_messages and time.time() < deadline:
+            time.sleep(0.02)
+        assert [m["text"] for m in a._api.sent_messages] == ["live one"]
+    finally:
+        a.stop()
+
+
+def test_pause_and_quiet_survive_a_restart(tmp_path):
+    a, _ = _muting_alerter(tmp_path)
+    a._mute_command("/pause", "")
+    a._mute_command("/quiet", "23:00-07:00")
+    b = _alerter(store_path=str(tmp_path / "pending.json"))
+    assert b._paused_until == float("inf") and b._quiet == (1380, 420)
+    assert "Quiet hours: 23:00-07:00" in b._mute_command("/resume", "")
+    c = _alerter(store_path=str(tmp_path / "pending.json"))
+    assert c._paused_until is None
+    c._mute_command("/quiet", "off")
+    assert _alerter(store_path=str(tmp_path / "pending.json"))._quiet is None
+
+
+def test_bad_pause_input_changes_nothing(tmp_path):
+    a, _ = _muting_alerter(tmp_path)
+    assert a._mute_command("/pause", "soon").startswith("Use:")
+    assert a._mute_command("/quiet", "late").startswith("Use:")
+    assert not a.muted()
+
+
+def test_pause_commands_are_owner_only_and_answer_while_paused():
+    sent = []
+    a = _alerter(on_command=lambda c, arg: "status text")
+    a._send_later = lambda method, payload: sent.append(payload)
+    a._dispatch_message({"chat": {"id": 555}, "from": {"id": 555}, "text": "/pause 1h", "date": time.time()})
+    assert sent == []  # not the owner chat

@@ -7,6 +7,7 @@ Nothing here can change or send anything.
 from __future__ import annotations
 
 import json
+import re
 import time
 
 LAST_COUNT = 5
@@ -22,7 +23,48 @@ HELP = ("Commands (read-only):\n"
         "/status - bot, channels, banning\n"
         "/last - the newest join decisions\n"
         "/check <nick> - that nick's newest join\n"
-        "/pending - send unanswered alerts again")
+        "/pending - send unanswered alerts again\n"
+        "/pause [30m|2h|1d] - no alerts for a while (none: until /resume)\n"
+        "/resume - alerts on again\n"
+        "/quiet 23:00-07:00 - no alerts in that daily window (server time); /quiet off")
+
+
+PAUSE_MAX = 30 * 24 * 3600
+
+
+def parse_duration(text: str):
+    """"30m", "2h", "1d" or a bare number of minutes -> seconds, or None."""
+    m = re.fullmatch(r"(\d{1,4})\s*([mhd]?)", text.strip().lower())
+    if not m or int(m.group(1)) == 0:
+        return None
+    seconds = int(m.group(1)) * {"": 60, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    return seconds if seconds <= PAUSE_MAX else None
+
+
+def parse_quiet(text: str):
+    """"23:00-07:00" -> (start, end) in minutes after midnight, or None."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})", text.strip())
+    if not m:
+        return None
+    h1, m1, h2, m2 = (int(g) for g in m.groups())
+    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
+        return None
+    start, end = h1 * 60 + m1, h2 * 60 + m2
+    return (start, end) if start != end else None
+
+
+def in_quiet(quiet, now: float) -> bool:
+    """Is server-local time inside the daily window (may cross midnight)?"""
+    if not quiet:
+        return False
+    local = time.localtime(now)
+    minute = local.tm_hour * 60 + local.tm_min
+    start, end = quiet
+    return start <= minute < end if start < end else (minute >= start or minute < end)
+
+
+def clock(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 def joins_newest_first(path: str, max_bytes: int = 8 * 1024 * 1024):

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.20
+
+- Telegram: `/pause [30m|2h|1d]`, `/resume` and daily quiet hours with `/quiet 23:00-07:00`. Held alerts are kept for `/pending`.
+
 ## 1.19
 
 - Telegram: alerts now have Allow, Warn and Ban buttons (older alerts keep working). Each only saves your mark.
